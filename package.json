@@ -1,0 +1,11 @@
+{
+  "name": "asistente-maruz",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Asistente Comercial IA con memoria por cliente para Inversora Maruz S.A.S. (Yopal, Casanare)",
+  "scripts": {
+    "dev": "npx --yes serve -l 4173 .",
+    "cf:dev": "npx --yes wrangler@latest dev",
+    "cf:deploy": "npx --yes wrangler@latest deploy"
+  }
+}

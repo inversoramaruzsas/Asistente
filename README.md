@@ -4,7 +4,14 @@ Aplicación web comercial creada para **Inversora Maruz S.A.S.** (Carrera 17 con
 
 ## Funcionalidades principales
 
-- **Clientes por ID de celular con memoria persistente:** cada chat se identifica por el número de celular (normalizado con enlace directo `wa.me/57...`) y almacena todo el historial de mensajes, capturas de pantalla, opciones elegidas, citas y notas de seguimiento en **IndexedDB** (sin límite de 5 MB) + respaldo JSON + sincronización opcional en **Cloudflare KV**.
+- **Interfaz móvil estilo WhatsApp (PWA Android + gestos):**
+  - **Botón flotante `+` buscador/creador:** escribe un número de celular; si ya existe abre su chat al instante, si es nuevo lo crea nombrado con su teléfono.
+  - **Chat a pantalla completa con gestos Android:** desliza desde el borde izquierdo (o usa el botón atrás de Android) para volver a chats; desliza entre las 3 pestañas inferiores (**Chats · CRM Gantt · Notificaciones**).
+  - **Mantener oprimido (long-press) en cualquier chat:** abre hoja inferior para cambiar etapa del embudo, agendar/editar fecha de cita o eliminar el chat.
+  - **Priorización visual naranja → rojo:** los clientes urgentes (citas de hoy/mañana, citas vencidas, prontos de cierre o sin seguimiento) se fijan arriba coloreados de naranja a rojo; el resto se ordena por último mensaje arriba igual que WhatsApp.
+  - **CRM Gantt en tiempo real:** visualiza tus etapas (`Contacto → Cita programada → Visita a terreno → Pronto de cierre → Cerrado ganado`), línea de tiempo con marcador **AHORA**, control de velocidad entre cita programada y visita cumplida, y lista prioritaria de quienes ya fueron a terreno.
+  - **Campanita de notificaciones con puntito rojo y sonido:** te pregunta directamente el estado del cliente (*¿ya vino a oficina?, ¿ya le envió recordación de mañana?*), permitiendo responder con 1 toque o texto libre para actualizar automáticamente la memoria y etapa del cliente.
+- **Memoria persistente por celular:** historial completo (incluye capturas de pantalla) en **IndexedDB** + respaldo JSON + sincronización opcional en **Cloudflare KV**.
 - **IA flexible (3 modos):**
   1. **API Key propia (en Configuración):** soporta **Google Gemini** (con lectura visual de capturas de pantalla de WhatsApp), **OpenAI GPT-4o / 4o-mini** (con visión), **Groq** (Llama 3.3 / Scout Vision), **OpenRouter** o endpoint OpenAI-compatible.
   2. **Cloudflare Workers AI nativa (`worker.js`):** al desplegar en Cloudflare Workers, `/api/ai` ejecuta inferencia nativa sin requerir API Key externa.

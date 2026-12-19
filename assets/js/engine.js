@@ -256,7 +256,7 @@ Devuelve ÚNICAMENTE un objeto JSON válido con estas claves exactas:
   "graphicRecommendations": ["Recomendación gráfica concreta 1", "Recomendación gráfica concreta 2", "Recomendación gráfica concreta 3"],
   "grokmeTips": "Anotación práctica indicando qué recurso exacto de capacitacion.grok.me (plano PDF, foto aérea, vista 360°, video o captura) usar ahora con este cliente.",
   "tacticalNote": "Nota breve para Jean Carlos (1-2 frases) sobre estrategia de seguimiento, temperatura del cliente y cómo calibrar el siguiente paso.",
-  "suggestedStage": "nuevo|calificando|cotizado|cita_agendada|visito|negociacion|cerrado|pausa"
+  "suggestedStage": "contacto|cita_programada|visita_terreno|pronto_cierre|cerrado|pausa"
 }`;
   }
 
@@ -327,7 +327,7 @@ Devuelve ÚNICAMENTE un objeto JSON válido con estas claves exactas:
         parsed.grokmeTips ||
         `En capacitacion.grok.me abre la ficha de ${project.name} para descargar ${project.media?.planoPdf ? "el plano PDF y las fotos aéreas" : "las fotos aéreas y ubicación GPS"}.`,
       tacticalNote: parsed.tacticalNote || "Prioriza confirmación de hora exacta y modalidad de transporte para asegurar puntualidad.",
-      suggestedStage: parsed.suggestedStage || "calificando",
+      suggestedStage: window.MARUZ_STORAGE ? window.MARUZ_STORAGE.migrateStage(parsed.suggestedStage || "contacto") : (parsed.suggestedStage || "contacto"),
       engineUsed
     };
   }
@@ -485,7 +485,7 @@ Para nosotros su puntualidad y compromiso son fundamentales, ya que tenemos pers
     const greet = client.name ? `${schedule.greeting}, ${client.name}` : `${schedule.greeting}`;
     const isShalom = project.id === "shalom";
     const priorAssistantTurns = (client.messages || []).filter((m) => m.role === "assistant").length;
-    const alreadyQuoted = priorAssistantTurns > 0 && ["cotizado", "cita_agendada", "visito", "negociacion"].includes(client.stage);
+    const alreadyQuoted = priorAssistantTurns > 0 && ["cita_programada", "visita_terreno", "pronto_cierre"].includes(client.stage);
 
     const vehicleCommitmentParagraph = `Le brindo asesoría totalmente personalizada y, si lo desea, ponemos a su disposición un vehículo de la empresa con conductor y equipo técnico calificado para acompañarlo en la ruta (o si prefiere ir en su vehículo propio, no hay ningún inconveniente). Todo esto lo asume 100% Inversora Maruz sin ningún costo para usted; por eso le pido confirmar con seguridad su asistencia y, si surgiera alguna eventualidad, avisarnos a tiempo para darle la oportunidad a otra familia.`;
 
@@ -508,12 +508,12 @@ Para nosotros su puntualidad y compromiso son fundamentales, ya que tenemos pers
     let option2 = "";
     let closingTechnique1 = "Doble Alternativa + Sentido de Urgencia";
     let closingTechnique2 = "Miopía de Valor + Compromiso de Vehículo";
-    let suggestedStage = client.stage || "calificando";
+    let suggestedStage = client.stage || "contacto";
     let tacticalNote = "";
     const graphicRecommendations = [];
 
     if (intent === "price" || intent === "general_intro" || intent === "screenshot_or_blank") {
-      suggestedStage = "cotizado";
+      suggestedStage = client.stage && client.stage !== "contacto" ? client.stage : "contacto";
       closingTechnique1 = "Doble Alternativa + Urgencia de Agenda";
       closingTechnique2 = "Cierre de Prueba + Compromiso de Vehículo";
 
@@ -550,7 +550,7 @@ Cuénteme, ¿cuál de estas modalidades le llama más la atención y prefiere qu
         ? "Se procesó contexto de captura de pantalla. Opción 1 va directo a precios + cita urgente; Opción 2 indaga modalidad preferida + vehículo."
         : "Lead en etapa informativa/precio. Usa Opción 1 para empujar cita hoy/mañana o Opción 2 para calificar presupuesto + vehículo.";
     } else if (intent === "location") {
-      suggestedStage = alreadyQuoted ? "cotizado" : "calificando";
+      suggestedStage = alreadyQuoted ? client.stage : "contacto";
       closingTechnique1 = "Cierre Condicional + Doble Alternativa";
       closingTechnique2 = "Miopía de Valor + Prueba Social";
 
@@ -581,7 +581,7 @@ Muchos clientes que venían solo a revisar la ubicación terminaron separando su
       );
       tacticalNote = "El cliente valida ubicación y cercanía: combina mapa/fotos aéreas con invitación inmediata a visita sin costo.";
     } else if (intent === "schedule_visit") {
-      suggestedStage = "cita_agendada";
+      suggestedStage = "cita_programada";
       closingTechnique1 = "Cierre Presuntivo + Compromiso de Vehículo";
       closingTechnique2 = "Doble Alternativa + Urgencia de Cupos";
 
@@ -609,11 +609,11 @@ Como asignamos vehículo empresarial, conductor y equipo técnico calificado esp
       graphicRecommendations.push(
         "Enviar foto real de salida a terreno con equipo técnico/vehículo para generar confianza y compromiso.",
         "Enviar ubicación exacta de la oficina (Carrera 17 con Calle 19 esquina, Barrio La Esperanza, Yopal).",
-        "Al confirmar fecha y hora, actualiza los campos de Cita arriba y envía el Mensaje de Recordación 2 horas antes."
+        "Al confirmar fecha y hora, registra la fecha de Cita para activar el seguimiento rápido en el Gantt y recordación automática."
       );
-      tacticalNote = "Cliente caliente listo para agendar. Fija hora exacta + transporte + nombre y pasa la etapa a 'Cita / Salida agendada'.";
+      tacticalNote = "Cliente caliente listo para agendar. Fija hora exacta + transporte y pasa a 'Cita programada'.";
     } else if (intent === "objection_price") {
-      suggestedStage = "cotizado";
+      suggestedStage = client.stage || "contacto";
       closingTechnique1 = "Cierre por Rebote + Miopía de Valor";
       closingTechnique2 = "Cierre Benjamín Franklin + Doble Alternativa";
 
@@ -644,7 +644,7 @@ ${vehicleCommitmentParagraph}
       );
       tacticalNote = "Objeción de presupuesto: ancla en la cuota de $300.000/mes de Shalom y quita fricción ofreciendo cita/llamada sin costo.";
     } else if (intent === "objection_think") {
-      suggestedStage = "calificando";
+      suggestedStage = client.stage || "contacto";
       closingTechnique1 = "Cierre por Rebote + Oportunidad Perdida";
       closingTechnique2 = "Cierre de Micro-Acuerdo + Doble Alternativa";
 
@@ -670,7 +670,7 @@ Así le preparo el resumen exacto y lo revisamos en una llamada breve de 3 minut
       );
       tacticalNote = "Objeción 'lo voy a pensar': invita a la pareja/familia a la visita sin costo (Opción 1) o destapa la duda real con micro-acuerdo (Opción 2).";
     } else if (intent === "objection_trust") {
-      suggestedStage = "calificando";
+      suggestedStage = client.stage || "contacto";
       closingTechnique1 = "Cierre Benjamín Franklin + Respaldo Presencial";
       closingTechnique2 = "Cierre Puercoespín + Cita en Oficina";
 
@@ -722,8 +722,7 @@ Si le parece, podemos conversar solo 3 minutos por llamada *${schedule.primaryPa
       );
       tacticalNote = "Reactivación de cliente sin respuesta: combina novedad/escasez de cupos (Opción 1) o pregunta suave de micro-acuerdo (Opción 2).";
     } else {
-      // Seguimiento activo coherente con historial
-      suggestedStage = client.stage === "nuevo" ? "calificando" : client.stage;
+      suggestedStage = client.stage || "contacto";
       closingTechnique1 = "Doble Alternativa + Compromiso de Vehículo";
       closingTechnique2 = "Cierre Directo + Miopía de Valor";
 

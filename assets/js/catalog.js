@@ -143,14 +143,12 @@ En cualquier párrafo o bloque de texto dentro del mensaje que supere las 20 pal
   ];
 
   const STAGES = [
-    { id: "nuevo", label: "Nuevo lead", color: "#5e6b78" },
-    { id: "calificando", label: "Calificando", color: "#a6843d" },
-    { id: "cotizado", label: "Cotizado", color: "#2b5b84" },
-    { id: "cita_agendada", label: "Cita / Salida agendada", color: "#1f6b4a" },
-    { id: "visito", label: "Visitó terreno", color: "#0f766e" },
-    { id: "negociacion", label: "Separación / Negociación", color: "#b45309" },
-    { id: "cerrado", label: "Cerrado ganado", color: "#14532d" },
-    { id: "pausa", label: "Seguimiento / Pausa", color: "#9d2c22" }
+    { id: "contacto", label: "Contacto / Lead", short: "Contacto", color: "#5e6b78", ganttOrder: 1 },
+    { id: "cita_programada", label: "Cita programada", short: "Cita", color: "#d97706", ganttOrder: 2 },
+    { id: "visita_terreno", label: "Visita a terreno", short: "Terreno", color: "#0284c7", ganttOrder: 3 },
+    { id: "pronto_cierre", label: "Pronto de cierre", short: "Cierre pronto", color: "#15803d", ganttOrder: 4 },
+    { id: "cerrado", label: "Cerrado ganado", short: "Cerrado", color: "#14532d", ganttOrder: 5 },
+    { id: "pausa", label: "Pausa / Recuperar", short: "Pausa", color: "#9d2c22", ganttOrder: 6 }
   ];
 
   const PROJECTS = [

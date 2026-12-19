@@ -1,10 +1,19 @@
-/* Controlador principal · Asistente Comercial Inversora Maruz S.A.S. */
+/* Controlador Móvil Estilo WhatsApp · Asistente Maruz S.A.S.
+ * - Lista de chats nombrada por número de celular, urgentes (naranja->rojo) arriba y resto por última actividad
+ * - Botón (+) buscador + creador de celular (si existe abre chat, si no lo crea)
+ * - Chat a pantalla completa con gestos Android (swipe back + botón atrás History API)
+ * - Menú al mantener oprimido (long-press) para cambiar etapa, agendar cita o eliminar
+ * - CRM Gantt en tiempo real + control de velocidad cita->visita + prontos de cierre
+ * - Notificaciones interactivas conversacionales con campanita, puntito rojo y sonido Web Audio
+ */
 
 (() => {
   const DATA = window.MARUZ_DATA;
+  const ALERTS = window.MARUZ_ALERTS;
   const STORAGE = window.MARUZ_STORAGE;
   const ENGINE = window.MARUZ_ENGINE;
 
+  const TAB_ORDER = ["chats", "gantt", "notifs"];
   const MODEL_DEFAULTS = {
     gemini: "gemini-2.5-flash",
     openai: "gpt-4o-mini",
@@ -18,12 +27,22 @@
   let appState = null;
   let aiConfig = STORAGE.loadAiConfig();
   let cloudHealth = { ok: false, ai: false, kv: false };
-  let activeFilter = "all";
-  let searchQuery = "";
-  let composerMode = "client";
+
+  let activeTab = "chats";
+  let openChatClientId = null;
+  let longPressClientId = null;
+  let chatFilter = "all";
+  let chatSearch = "";
+  let ganttFilter = "all";
   let stagedImageDataUrl = null;
   let isGenerating = false;
   let toastTimer = null;
+
+  // Registro de pestaña activa dentro de cada burbuja de respuesta (msgId -> 'opt1'|'opt2'|'rem'|'graf')
+  const bubbleTabState = {};
+  // Registro de notificaciones ya sonadas para disparar campanita cuando aparece una nueva
+  const seenNotifIds = new Set();
+  let initialNotifHydrated = false;
 
   const $ = (id) => document.getElementById(id);
 
@@ -32,7 +51,7 @@
     el.textContent = msg;
     el.classList.add("show");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2500);
   }
 
   function escapeHtml(str) {
@@ -44,66 +63,67 @@
       .replace(/'/g, "&#39;");
   }
 
-  /**
-   * Renderiza texto estilo WhatsApp (negritas *texto* y bloques de cita "> ")
-   * manteniendo fiel el contenido que se copiará literalmente al portapapeles.
-   */
   function renderWhatsAppHtml(rawText) {
-    const lines = String(rawText || "").split("\n");
-    return lines
+    return String(rawText || "")
+      .split("\n")
       .map((line) => {
         const trimmed = line.trim();
-        if (!trimmed) return '<div style="height:6px"></div>';
+        if (!trimmed) return '<div style="height:5px"></div>';
         const isQuote = trimmed.startsWith("> ");
         const body = isQuote ? trimmed.slice(2) : trimmed;
         const formatted = escapeHtml(body).replace(/\*([^*]+)\*/g, "<strong>$1</strong>");
         if (isQuote) {
-          return `<span class="wa-quote-line"><span class="wa-quote-prefix">&gt;</span>${formatted}</span>`;
+          return `<span class="wa-quote-block"><span class="wa-quote-sign">&gt;</span>${formatted}</span>`;
         }
         return `<p>${formatted}</p>`;
       })
       .join("");
   }
 
-  function formatRelativeTime(iso) {
+  function formatWaListTime(iso) {
     if (!iso) return "";
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return "";
+    const todayStr = ALERTS.getBogotaNowParts(new Date()).dateStr;
+    const msgStr = ALERTS.getBogotaNowParts(d).dateStr;
+    if (todayStr === msgStr) {
+      return new Intl.DateTimeFormat("es-CO", {
+        timeZone: "America/Bogota",
+        hour: "numeric",
+        minute: "2-digit",
+        hour12: true
+      }).format(d);
+    }
     return new Intl.DateTimeFormat("es-CO", {
       timeZone: "America/Bogota",
-      day: "2-digit",
-      month: "short",
-      hour: "numeric",
-      minute: "2-digit",
-      hour12: true
+      day: "numeric",
+      month: "short"
     }).format(d);
   }
 
-  function getActiveClient() {
-    if (!appState || !appState.clients.length) return null;
-    return (
-      appState.clients.find((c) => c.id === appState.activeClientId) || appState.clients[0]
-    );
+  function getClientById(id) {
+    return (appState?.clients || []).find((c) => c.id === id) || null;
+  }
+
+  function getStageObj(stageId) {
+    return DATA.STAGES.find((s) => s.id === stageId) || DATA.STAGES[0];
   }
 
   function persist() {
     STORAGE.saveState(appState);
   }
 
-  /* ==================== RELOJ EN VIVO YOPAL ==================== */
+  /* ==================== RELOJ Y CLOUDFLARE HEALTH ==================== */
 
-  function updateClockStrip() {
+  function updateTopbarClock() {
     const sched = ENGINE.getYopalSchedule();
-    $("yopalClockTime").textContent = `Yopal · ${sched.timeDisplay}`;
-    $("yopalNextSlot").textContent = `Urgente: ${sched.urgentSingle}`;
+    $("topbarClockSub").textContent = `Yopal · ${sched.timeDisplay} · Urgente: ${sched.urgentSingle}`;
   }
-
-  /* ==================== SALUD DE CLOUDFLARE WORKER ==================== */
 
   async function probeCloudflareHealth() {
     if (window.location.hostname.endsWith("github.io") || window.location.protocol === "file:") {
       cloudHealth = { ok: false, ai: false, kv: false };
-      updateAiStatusBadge();
+      updateAiPill();
       return;
     }
     try {
@@ -117,7 +137,7 @@
     } catch {
       cloudHealth = { ok: false, ai: false, kv: false };
     }
-    updateAiStatusBadge();
+    updateAiPill();
   }
 
   function getEffectiveEngineLabel() {
@@ -128,367 +148,598 @@
       return "Motor Maruz";
     }
     if (p === "native") return "Motor Maruz";
-    if (p === "cloudflare") return cloudHealth.ai ? "Cloudflare AI" : "CF AI (sin worker)";
-    return aiConfig.apiKey ? `${p.toUpperCase()} API` : `${p.toUpperCase()} (sin key)`;
+    if (p === "cloudflare") return cloudHealth.ai ? "Cloudflare AI" : "CF AI";
+    return aiConfig.apiKey ? `${p.toUpperCase()} API` : "Sin API Key";
   }
 
-  function updateAiStatusBadge() {
-    const btn = $("btnOpenAiConfig");
-    const label = getEffectiveEngineLabel();
-    $("aiStatusShort").textContent = label;
-    const isAiLive = Boolean(aiConfig.apiKey) || cloudHealth.ai;
-    btn.classList.toggle("ai-ready", isAiLive);
-    $("aiStatusDot").style.color = isAiLive ? "var(--moss)" : "var(--gold)";
+  function updateAiPill() {
+    $("aiPillText").textContent = getEffectiveEngineLabel();
+    const live = Boolean(aiConfig.apiKey) || cloudHealth.ai;
+    $("btnOpenAiQuick").classList.toggle("is-live", live);
   }
 
-  /* ==================== RENDER: LISTA DE CLIENTES ==================== */
+  /* ==================== EVALUACIÓN GLOBAL DE URGENCIAS Y NOTIFICACIONES ==================== */
 
-  function renderClientList() {
-    const container = $("clientList");
-    const q = searchQuery.trim().toLowerCase();
-    const active = getActiveClient();
+  function evaluateAllClients() {
+    const now = new Date();
+    const map = new Map();
+    const notifications = [];
 
-    const filtered = appState.clients
-      .filter((c) => {
-        if (activeFilter === "activos" && ["cerrado", "pausa"].includes(c.stage)) return false;
-        if (activeFilter === "cita_agendada" && c.stage !== "cita_agendada") return false;
-        if (activeFilter === "cerrado" && c.stage !== "cerrado") return false;
-        if (!q) return true;
-        const proj = DATA.getProjectById(c.projectId);
-        return (
-          (c.phone || "").includes(q) ||
-          (c.name || "").toLowerCase().includes(q) ||
-          (proj?.name || "").toLowerCase().includes(q) ||
-          (c.notes || "").toLowerCase().includes(q)
-        );
-      })
+    for (const client of appState.clients) {
+      const ev = ALERTS.evaluateClient(client, now);
+      map.set(client.id, ev);
+      if (ev.notification) notifications.push(ev.notification);
+    }
+
+    notifications.sort((a, b) => (b.severity === "critical" ? 1 : 0) - (a.severity === "critical" ? 1 : 0));
+
+    // Sonido cuando entra una notificación nueva después de la carga inicial
+    let hasBrandNew = false;
+    for (const n of notifications) {
+      if (!seenNotifIds.has(n.id)) {
+        seenNotifIds.add(n.id);
+        if (initialNotifHydrated) hasBrandNew = true;
+      }
+    }
+    initialNotifHydrated = true;
+
+    if (hasBrandNew && appState.soundEnabled) {
+      ALERTS.playChime();
+    }
+
+    return { map, notifications };
+  }
+
+  /* ==================== NAVEGACIÓN DE PESTAÑAS + HISTORY API ANDROID ==================== */
+
+  function switchTab(tabName) {
+    if (!TAB_ORDER.includes(tabName)) return;
+    activeTab = tabName;
+
+    document.querySelectorAll(".wa-tab-pane").forEach((pane) => {
+      pane.classList.toggle("active", pane.dataset.tab === tabName);
+    });
+    document.querySelectorAll(".nav-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.nav === tabName);
+    });
+
+    const titles = {
+      chats: "Asistente Maruz",
+      gantt: "CRM Gantt · Embudo",
+      notifs: "Notificaciones"
+    };
+    $("topbarTitle").textContent = titles[tabName] || "Asistente Maruz";
+    $("btnFabAdd").classList.toggle("hidden", tabName !== "chats" || Boolean(openChatClientId));
+
+    if (tabName === "gantt") renderGanttView();
+    if (tabName === "notifs") renderNotificationsView();
+  }
+
+  function openSheet(sheetId) {
+    $(sheetId).classList.add("open");
+    try {
+      history.pushState({ view: "sheet", sheetId }, "");
+    } catch {
+      // ignore
+    }
+  }
+
+  function closeSheet(sheetId, fromPop = false) {
+    const el = $(sheetId);
+    if (!el || !el.classList.contains("open")) return;
+    el.classList.remove("open");
+    if (!fromPop && history.state?.view === "sheet" && history.state?.sheetId === sheetId) {
+      // Mantiene historial limpio sin forzar salida
+    }
+  }
+
+  function closeAllSheets() {
+    document.querySelectorAll(".sheet-backdrop.open").forEach((el) => el.classList.remove("open"));
+    $("lightboxWrap").classList.remove("open");
+  }
+
+  function openClientChat(clientId, pushHistory = true) {
+    const client = getClientById(clientId);
+    if (!client) return;
+    openChatClientId = client.id;
+    appState.activeClientId = client.id;
+    closeAllSheets();
+    renderChatView();
+    $("chatView").classList.add("open");
+    $("chatView").setAttribute("aria-hidden", "false");
+    $("btnFabAdd").classList.add("hidden");
+    if (pushHistory) {
+      try {
+        history.pushState({ view: "chat", clientId: client.id }, "");
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function closeClientChat() {
+    if (!openChatClientId) return;
+    openChatClientId = null;
+    $("chatView").style.transform = "";
+    $("chatView").classList.remove("open", "swiping");
+    $("chatView").setAttribute("aria-hidden", "true");
+    $("btnFabAdd").classList.toggle("hidden", activeTab !== "chats");
+    renderAllMainViews();
+  }
+
+  /* ==================== TAB 1: RENDER LISTA DE CHATS (WHATSAPP) ==================== */
+
+  function renderChatsList(evalData) {
+    const { map } = evalData;
+    const container = $("chatsListContainer");
+    const q = chatSearch.trim().toLowerCase();
+
+    const filtered = appState.clients.filter((c) => {
+      const ev = map.get(c.id);
+      if (chatFilter === "urgentes" && ev.level === "normal") return false;
+      if (["cita_programada", "visita_terreno", "pronto_cierre"].includes(chatFilter) && c.stage !== chatFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const proj = DATA.getProjectById(c.projectId);
+      return (
+        (c.phone || "").includes(q.replace(/\s+/g, "")) ||
+        (c.name || "").toLowerCase().includes(q) ||
+        (proj?.name || "").toLowerCase().includes(q)
+      );
+    });
+
+    // Regla exacta solicitada:
+    // 1) Urgentes (rojo primero, luego naranja) SIEMPRE arriba
+    // 2) El resto organizado por último mensaje / respuesta arriba (como WhatsApp)
+    const urgentClients = filtered
+      .filter((c) => map.get(c.id).level !== "normal")
+      .sort((a, b) => {
+        const ea = map.get(a.id);
+        const eb = map.get(b.id);
+        if (eb.score !== ea.score) return eb.score - ea.score;
+        return new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0);
+      });
+
+    const regularClients = filtered
+      .filter((c) => map.get(c.id).level === "normal")
       .sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
 
     if (!filtered.length) {
-      container.innerHTML = `<div style="padding:18px;text-align:center;color:var(--ink-muted);font-size:0.8rem;">
-        No hay clientes que coincidan.<br/>Crea uno nuevo con su número de celular.
+      container.innerHTML = `<div class="empty-state">
+        <strong>No hay chats en este filtro</strong>
+        Toca el botón verde <b>+</b> para buscar un número de celular o iniciar un cliente nuevo.
       </div>`;
       return;
     }
 
-    container.innerHTML = filtered
-      .map((c) => {
-        const proj = DATA.getProjectById(c.projectId);
-        const stageObj = DATA.STAGES.find((s) => s.id === c.stage) || DATA.STAGES[0];
-        const isActive = active && active.id === c.id;
-        const msgCount = (c.messages || []).length;
-        const apptPill = c.appointmentSlot
-          ? `<span style="font-size:0.67rem;color:var(--gold);font-weight:700;">🕒 ${escapeHtml(c.appointmentDate ? c.appointmentDate + " " : "")}${escapeHtml(c.appointmentSlot)}</span>`
-          : "";
+    const renderRow = (c) => {
+      const ev = map.get(c.id);
+      const proj = DATA.getProjectById(c.projectId);
+      const stage = getStageObj(c.stage);
+      const lastMsg = (c.messages || [])[c.messages.length - 1];
+      let preview = c.notes || `Chat listo · ${proj.name}`;
+      if (lastMsg) {
+        if (lastMsg.role === "assistant") {
+          const chosen = lastMsg.usedOption === 2 ? lastMsg.option2 : lastMsg.option1;
+          preview = `✓ Tú: ${String(chosen || "").replace(/^>\s*/gm, "").replace(/\*/g, "").slice(0, 72)}`;
+        } else if (lastMsg.role === "feedback") {
+          preview = `🧠 Nota: ${lastMsg.text}`;
+        } else {
+          preview = lastMsg.text || "📷 Captura de pantalla";
+        }
+      }
 
-        return `<button class="client-item ${isActive ? "active" : ""}" data-client-id="${escapeHtml(c.id)}" type="button" role="listitem">
-          <div class="client-item-top">
-            <span class="client-phone-id">📱 ${escapeHtml(STORAGE.formatPhoneDisplay(c.phone))}</span>
-            <span class="client-msg-count">${msgCount}</span>
+      const initials = (c.phone || "00").slice(-2);
+      const urgencyBadgeHtml = ev.badge
+        ? `<span class="mini-tag ${ev.level === "critical" ? "is-red" : "is-orange"}">${ev.level === "critical" ? "🔴" : "🟠"} ${escapeHtml(ev.badge)}</span>`
+        : "";
+      const apptText = c.appointmentDate
+        ? `<span class="mini-tag">📅 ${escapeHtml(ALERTS.formatShortDateEs(c.appointmentDate))}${c.appointmentSlot ? " · " + escapeHtml(c.appointmentSlot) : ""}</span>`
+        : "";
+
+      return `<div class="chat-row ${ev.colorClass}" data-client-id="${escapeHtml(c.id)}" role="listitem">
+        <div class="chat-avatar">
+          <span>${escapeHtml(initials)}</span>
+          <span class="avatar-stage-dot" style="background:${stage.color}" title="${escapeHtml(stage.label)}"></span>
+        </div>
+        <div class="chat-row-body">
+          <div class="chat-row-top">
+            <span class="chat-phone-title">${escapeHtml(STORAGE.formatPhoneDisplay(c.phone))}</span>
+            <span class="chat-time">${escapeHtml(formatWaListTime(c.updatedAt))}</span>
           </div>
-          <div class="client-name-line">${escapeHtml(c.name || "Cliente sin nombre")}</div>
-          <div class="client-meta-row">
-            <span class="proj-tag">${escapeHtml(proj.name)}</span>
-            <span class="stage-pill-mini">
-              <span class="stage-dot" style="background:${stageObj.color}"></span>
-              ${escapeHtml(stageObj.label)}
-            </span>
+          <div class="chat-preview-line">${c.name ? `<strong>${escapeHtml(c.name)}</strong> · ` : ""}${escapeHtml(preview)}</div>
+          <div class="chat-tags-row">
+            ${urgencyBadgeHtml}
+            <span class="mini-tag is-proj">${escapeHtml(proj.name)}</span>
+            <span class="mini-tag">${escapeHtml(stage.short)}</span>
+            ${!ev.badge ? apptText : ""}
           </div>
-          ${apptPill}
-        </button>`;
+        </div>
+        <button class="chat-more-btn" data-open-lp="${escapeHtml(c.id)}" type="button" aria-label="Opciones del chat">⋮</button>
+      </div>`;
+    };
+
+    let html = "";
+    if (urgentClients.length) {
+      html += `<div class="chats-section-label is-urgent">⚠️ Atención urgente / Seguimiento prioritario (${urgentClients.length})</div>`;
+      html += urgentClients.map(renderRow).join("");
+    }
+    if (regularClients.length) {
+      if (urgentClients.length) {
+        html += `<div class="chats-section-label">💬 Recientes (${regularClients.length})</div>`;
+      }
+      html += regularClients.map(renderRow).join("");
+    }
+
+    container.innerHTML = html;
+  }
+
+  /* ==================== TAB 2: CRM GANTT EN TIEMPO REAL ==================== */
+
+  function renderGanttView(evalData = null) {
+    const { map } = evalData || evaluateAllClients();
+    const now = new Date();
+    const bogota = ALERTS.getBogotaNowParts(now);
+    const todayStr = bogota.dateStr;
+
+    // 8 días: -2, -1, 0 (HOY), +1, +2, +3, +4, +5
+    const dayOffsets = [-2, -1, 0, 1, 2, 3, 4, 5];
+    const days = dayOffsets.map((off) => {
+      const ds = ALERTS.addDaysDateStr(todayStr, off);
+      return {
+        offset: off,
+        dateStr: ds,
+        label: off === 0 ? "HOY" : off === 1 ? "Mañana" : off === -1 ? "Ayer" : ALERTS.formatShortDateEs(ds),
+        startMs: Date.parse(`${ds}T00:00:00-05:00`),
+        endMs: Date.parse(`${ds}T23:59:59-05:00`)
+      };
+    });
+
+    const windowStart = days[0].startMs;
+    const windowEnd = days[days.length - 1].endMs;
+    const windowSpan = windowEnd - windowStart;
+    const nowPct = Math.max(0, Math.min(100, ((now.getTime() - windowStart) / windowSpan) * 100));
+
+    // KPIs de velocidad y embudo
+    const citasCount = appState.clients.filter((c) => c.stage === "cita_programada").length;
+    const terrenoCount = appState.clients.filter((c) => c.stage === "visita_terreno").length;
+    const prontoCount = appState.clients.filter((c) => c.stage === "pronto_cierre").length;
+
+    // Velocidad promedio cita -> visita (en horas)
+    const speedSamples = appState.clients
+      .filter((c) => c.scheduledAt && c.visitedAt)
+      .map((c) => Math.max(1, (Date.parse(c.visitedAt) - Date.parse(c.scheduledAt)) / 3600000));
+    const avgSpeedTxt = speedSamples.length
+      ? `${Math.round(speedSamples.reduce((a, b) => a + b, 0) / speedSamples.length)}h`
+      : "<24h";
+
+    $("ganttKpis").innerHTML = `
+      <div class="gkpi is-orange"><strong>${citasCount}</strong><span>Citas prog.</span></div>
+      <div class="gkpi"><strong>${terrenoCount}</strong><span>En terreno</span></div>
+      <div class="gkpi is-green"><strong>${prontoCount}</strong><span>Pronto cierre</span></div>
+      <div class="gkpi"><strong>${avgSpeedTxt}</strong><span>Vel. cita→visita</span></div>
+    `;
+
+    const list = appState.clients
+      .filter((c) => (ganttFilter === "all" ? true : c.stage === ganttFilter))
+      .sort((a, b) => {
+        const ea = map.get(a.id);
+        const eb = map.get(b.id);
+        if (eb.score !== ea.score) return eb.score - ea.score;
+        return getStageObj(a.stage).ganttOrder - getStageObj(b.stage).ganttOrder;
+      });
+
+    const headHtml = `<div class="gantt-days-head">
+      <div class="gantt-head-cell sticky-col">Cliente (ID)</div>
+      ${days
+        .map(
+          (d) =>
+            `<div class="gantt-head-cell ${d.offset === 0 ? "is-today" : ""}">${escapeHtml(d.label)}</div>`
+        )
+        .join("")}
+    </div>`;
+
+    const rowsHtml = list.length
+      ? list
+          .map((c) => {
+            const ev = map.get(c.id);
+            const stage = getStageObj(c.stage);
+            const proj = DATA.getProjectById(c.projectId);
+
+            const startMs = Date.parse(c.createdAt || now.toISOString()) || now.getTime();
+            const apptMs = ALERTS.getAppointmentTimestamp(c);
+            let barStartMs = Math.max(windowStart, Math.min(windowEnd - 12 * 3600000, startMs));
+            let barEndMs = apptMs ? Math.max(barStartMs + 16 * 3600000, apptMs + 6 * 3600000) : Math.max(barStartMs + 22 * 3600000, now.getTime() + 18 * 3600000);
+            if (c.stage === "pronto_cierre" || c.stage === "visita_terreno") {
+              barEndMs = Math.max(barEndMs, now.getTime() + 36 * 3600000);
+            }
+            barEndMs = Math.min(windowEnd, barEndMs);
+
+            const leftPct = Math.max(1, ((barStartMs - windowStart) / windowSpan) * 100);
+            const widthPct = Math.max(14, ((barEndMs - barStartMs) / windowSpan) * 100);
+            const barColor = ev.level === "critical" ? "#dc2626" : ev.level === "urgent" ? "#ea580c" : stage.color;
+
+            let apptMarkerHtml = "";
+            if (apptMs && apptMs >= windowStart && apptMs <= windowEnd) {
+              const apptPct = ((apptMs - windowStart) / windowSpan) * 100;
+              apptMarkerHtml = `<span class="gantt-appt-marker" style="left:${apptPct.toFixed(1)}%;" title="Cita: ${escapeHtml(c.appointmentDate)} ${escapeHtml(c.appointmentSlot || "")}"></span>`;
+            }
+
+            const barLabel = ev.badge || `${stage.short}${c.appointmentSlot ? " · " + c.appointmentSlot : ""}`;
+
+            return `<div class="gantt-row ${ev.colorClass}" data-gantt-client="${escapeHtml(c.id)}">
+              <div class="gantt-client-cell">
+                <span class="gantt-phone">${escapeHtml(STORAGE.formatPhoneDisplay(c.phone))}</span>
+                <span class="gantt-sub">${escapeHtml(proj.name)} · ${escapeHtml(stage.short)}</span>
+              </div>
+              <div class="gantt-track">
+                ${days.map((d) => `<div class="gantt-grid-col ${d.offset === 0 ? "is-today" : ""}"></div>`).join("")}
+                <div class="gantt-now-line" style="left:${nowPct.toFixed(1)}%;"></div>
+                <div class="gantt-bar" style="left:${leftPct.toFixed(1)}%;width:${Math.min(100 - leftPct, widthPct).toFixed(1)}%;background:${barColor};">
+                  ${escapeHtml(barLabel)}
+                </div>
+                ${apptMarkerHtml}
+              </div>
+            </div>`;
+          })
+          .join("")
+      : `<div class="empty-state"><strong>Sin clientes en esta etapa</strong></div>`;
+
+    $("ganttTable").innerHTML = headHtml + rowsHtml;
+
+    // Lista prioritaria de Prontos de Cierre (ya fueron a terreno)
+    const hotClosers = appState.clients.filter((c) => c.stage === "pronto_cierre" || c.stage === "visita_terreno");
+    $("hotClosersList").innerHTML = hotClosers.length
+      ? hotClosers
+          .map((c) => {
+            const proj = DATA.getProjectById(c.projectId);
+            const stage = getStageObj(c.stage);
+            return `<div class="match-item" data-open-hot="${escapeHtml(c.id)}">
+              <div>
+                <strong style="font-family:var(--font-mono);">${escapeHtml(STORAGE.formatPhoneDisplay(c.phone))}</strong>
+                <div class="hint">${c.name ? escapeHtml(c.name) + " · " : ""}${escapeHtml(proj.name)} · ${escapeHtml(stage.label)}</div>
+              </div>
+              <span class="mini-tag is-proj">Abrir chat ›</span>
+            </div>`;
+          })
+          .join("")
+      : `<div class="status-box">Cuando un cliente visite terreno, muévelo a <strong>Visita a terreno</strong> o <strong>Pronto de cierre</strong> para hacerle marcación estrecha aquí.</div>`;
+  }
+
+  /* ==================== TAB 3: NOTIFICACIONES INTERACTIVAS ==================== */
+
+  function renderNotificationsView(evalData = null) {
+    const { notifications } = evalData || evaluateAllClients();
+    $("btnToggleSound").textContent = appState.soundEnabled ? "🔊 Sonido ON" : "🔇 Silencio";
+
+    const listEl = $("notifList");
+    if (!notifications.length) {
+      listEl.innerHTML = `<div class="empty-state">
+        <strong>🎉 Todo al día, Jean Carlos</strong>
+        No hay citas sin confirmar ni clientes atrasados en este momento. Cuando se acerque una cita o haya un seguimiento urgente, sonará la campanita aquí.
+      </div>`;
+      return;
+    }
+
+    listEl.innerHTML = notifications
+      .map((n) => {
+        const actionsHtml = n.quickActions
+          .map(
+            (a) =>
+              `<button class="notif-action-btn" type="button" data-notif-action="${escapeHtml(a.id)}" data-client-id="${escapeHtml(n.clientId)}" data-next-stage="${escapeHtml(a.nextStage || "")}" data-snooze="${a.snoozeHours || 0}" data-note="${escapeHtml(a.note || "")}" data-open-chat="${a.openChat ? "1" : ""}" data-open-rem="${a.openReminder ? "1" : ""}" data-open-sched="${a.openSchedule ? "1" : ""}">${escapeHtml(a.label)}</button>`
+          )
+          .join("");
+
+        return `<article class="notif-card ${n.severity === "critical" ? "is-critical" : ""}">
+          <div class="notif-card-head">
+            <span class="notif-tag">${n.severity === "critical" ? "🔴" : "🟠"} ${escapeHtml(n.tag)}</span>
+            <button class="btn" type="button" data-open-notif-chat="${escapeHtml(n.clientId)}" style="padding:4px 9px;font-size:0.72rem;">Abrir chat ›</button>
+          </div>
+          <div class="notif-question">${escapeHtml(n.question)}</div>
+          <div class="notif-quick-btns">${actionsHtml}</div>
+          <form class="notif-reply-form" data-notif-reply-form="${escapeHtml(n.clientId)}">
+            <input type="text" placeholder="Responde rápido (ej: ya vino, confirmó 4pm, separó)..." />
+            <button type="submit">Registrar</button>
+          </form>
+        </article>`;
       })
       .join("");
   }
 
-  /* ==================== RENDER: CABECERA E INSPECTOR DEL CLIENTE ==================== */
+  function updateBottomBadges(evalData) {
+    const { map, notifications } = evalData;
+    const urgentChats = appState.clients.filter((c) => map.get(c.id).level !== "normal").length;
+    const citasYProntos = appState.clients.filter((c) => ["cita_programada", "visita_terreno", "pronto_cierre"].includes(c.stage)).length;
 
-  function populateProjectSelect(selectEl, selectedId) {
-    selectEl.innerHTML = DATA.PROJECTS.map(
-      (p) =>
-        `<option value="${escapeHtml(p.id)}" ${p.id === selectedId ? "selected" : ""}>${p.featured ? "★ " : ""}${p.num} · ${escapeHtml(p.name)} (${escapeHtml(p.category)})</option>`
-    ).join("");
+    const bChats = $("badgeChatsCount");
+    bChats.style.display = urgentChats > 0 ? "inline-flex" : "none";
+    bChats.textContent = String(urgentChats);
+    bChats.classList.toggle("nav-badge-red", urgentChats > 0);
+
+    const bGantt = $("badgeGanttCount");
+    bGantt.style.display = citasYProntos > 0 ? "inline-flex" : "none";
+    bGantt.textContent = String(citasYProntos);
+
+    const bNotif = $("badgeNotifCount");
+    bNotif.style.display = notifications.length > 0 ? "inline-flex" : "none";
+    bNotif.textContent = String(notifications.length);
   }
 
-  function populateStageSelect(selectEl, selectedId) {
-    selectEl.innerHTML = DATA.STAGES.map(
-      (s) =>
-        `<option value="${escapeHtml(s.id)}" ${s.id === selectedId ? "selected" : ""}>${escapeHtml(s.label)}</option>`
-    ).join("");
+  function renderAllMainViews() {
+    const evalData = evaluateAllClients();
+    updateBottomBadges(evalData);
+    renderChatsList(evalData);
+    if (activeTab === "gantt") renderGanttView(evalData);
+    if (activeTab === "notifs") renderNotificationsView(evalData);
+    updateAiPill();
   }
 
-  function renderActiveHeaderAndInspector() {
-    const client = getActiveClient();
-    $("advisorSubtitle").textContent = `${appState.matrix.advisorName || "Jean Carlos"} · Yopal`;
+  /* ==================== VISTA CHAT PANTALLA COMPLETA ==================== */
 
-    if (!client) {
-      $("activePhoneBadge").textContent = "Sin cliente";
-      $("inputActiveClientName").value = "";
-      $("btnOpenWhatsApp").href = "https://wa.me/";
-      return;
-    }
+  function renderChatView() {
+    const client = getClientById(openChatClientId);
+    if (!client) return;
 
-    $("activePhoneBadge").textContent = STORAGE.formatPhoneDisplay(client.phone);
-    $("inputActiveClientName").value = client.name || "";
-    $("btnOpenWhatsApp").href = STORAGE.buildWhatsAppUrl(client.phone);
-
-    populateProjectSelect($("selectClientProject"), client.projectId || "shalom");
-    populateStageSelect($("selectClientStage"), client.stage || "nuevo");
-    $("selectClientTransport").value = client.transport || "por_definir";
-    $("inputAppointmentDate").value = client.appointmentDate || "";
-    $("selectAppointmentSlot").value = client.appointmentSlot || "";
-
-    // Inspector del proyecto
     const proj = DATA.getProjectById(client.projectId);
-    $("inspKicker").textContent = proj.badge || `PROYECTO #${proj.num} · ${proj.category.toUpperCase()}`;
-    $("inspTitle").textContent = proj.name;
-    $("inspSub").textContent = `${proj.vereda} · ${proj.area}`;
+    const stage = getStageObj(client.stage);
+    const ev = ALERTS.evaluateClient(client, new Date());
 
-    $("inspOffers").innerHTML = (proj.ofertas || [])
-      .map(
-        (o, idx) => `<div class="offer-card ${proj.id === "shalom" || idx === 0 ? "is-highlight" : ""}">
-          <strong>${escapeHtml(o.label)}</strong>
-          <p>${escapeHtml(o.resumen)}</p>
-        </div>`
-      )
-      .join("");
+    $("chatHeaderAvatar").textContent = (client.phone || "00").slice(-2);
+    $("chatHeaderPhone").textContent = STORAGE.formatPhoneDisplay(client.phone);
+    $("chatHeaderSub").textContent = `${client.name ? client.name + " · " : ""}${proj.name} · ${stage.short}`;
+    $("btnChatOpenWa").href = STORAGE.buildWhatsAppUrl(client.phone);
 
-    $("inspLectura").textContent = proj.lectura || "";
+    // Strip contextual clickeable
+    const apptLabel = client.appointmentDate
+      ? `${ALERTS.formatShortDateEs(client.appointmentDate)}${client.appointmentSlot ? " " + client.appointmentSlot : ""}`
+      : "Programar cita";
+    const transportMap = {
+      empresa: "🚗 Vehículo empresa",
+      propio: "🚙 Vehículo propio",
+      oficina: "🏢 Oficina",
+      llamada: "📞 Llamada",
+      por_definir: "🚗 Transporte"
+    };
 
-    $("inspSpecs").innerHTML = `
-      <div class="kv-row"><span>Categoría</span><strong>${escapeHtml(proj.category)}</strong></div>
-      <div class="kv-row"><span>Área predominante</span><strong>${escapeHtml(proj.area)}</strong></div>
-      <div class="kv-row"><span>Cuotas partes</span><strong>${proj.cuotasPartes ? proj.cuotasPartes.toLocaleString("es-CO") : "Ver plano"}</strong></div>
-      <div class="kv-row"><span>Distancia Yopal</span><strong>${proj.distYopalKm ? `~${proj.distYopalKm} km` : "Casanare"}</strong></div>
+    $("chatContextStrip").innerHTML = `
+      <button class="ctx-chip" data-open-cinfo="1" type="button">🏡 ${escapeHtml(proj.name)}</button>
+      <button class="ctx-chip ${ev.level === "critical" ? "is-red" : ev.level === "urgent" ? "is-orange" : ""}" data-open-cinfo="1" type="button">● ${escapeHtml(stage.short)}</button>
+      <button class="ctx-chip ${ev.level === "critical" ? "is-red" : ""}" data-open-cinfo="1" type="button">📅 ${escapeHtml(apptLabel)}</button>
+      <button class="ctx-chip" data-open-cinfo="1" type="button">${transportMap[client.transport || "por_definir"]}</button>
     `;
 
-    const links = [];
-    if (proj.media?.planoPdf) {
-      links.push({ label: "📐 Plano PDF oficial (grok.me)", url: proj.media.planoPdf });
-    }
-    if (proj.mapsUrl) {
-      links.push({ label: "📍 Ubicación GPS Google Maps", url: proj.mapsUrl });
-    }
-    (proj.media?.fotosAereas || []).slice(0, 2).forEach((url, i) => {
-      links.push({ label: `🚁 Foto aérea ${i + 1} (${proj.name})`, url });
-    });
-    (proj.media?.vista360 || []).forEach((url, i) => {
-      if (url.startsWith("http")) {
-        links.push({ label: `🌐 Vista 360° #${i + 1}`, url });
-      }
-    });
-    links.push({ label: "🎓 Abrir capacitacion.grok.me", url: DATA.GROKME_BASE });
-    links.push({ label: "🗺️ Abrir Atlas Maruz (24 proy.)", url: `${DATA.ATLAS_URL}#proyecto=${proj.id}` });
-
-    $("inspMediaLinks").innerHTML = links
-      .map(
-        (l) =>
-          `<a class="media-link-item" href="${escapeHtml(l.url)}" target="_blank" rel="noopener"><span>${escapeHtml(l.label)}</span><span>↗</span></a>`
-      )
-      .join("");
-
-    $("inputClientBudget").value = client.budgetNote || "";
-    $("inputClientNotes").value = client.notes || "";
-  }
-
-  /* ==================== RENDER: STREAM DE MEMORIA Y OPCIONES ==================== */
-
-  function renderOptionBox(msg, optNum, client) {
-    const text = optNum === 1 ? msg.option1 : msg.option2;
-    const technique = optNum === 1 ? msg.closingTechnique1 : msg.closingTechnique2;
-    const isUsed = msg.usedOption === optNum;
-    const qInfo = ENGINE.analyzeQuoteRule(text);
-    const waHref = STORAGE.buildWhatsAppUrl(client.phone, text);
-
-    return `<div class="option-box ${isUsed ? "is-used" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-opt="${optNum}">
-      <div class="option-box-head">
-        <span class="option-title">
-          <span>Opción ${optNum}</span>
-          ${isUsed ? '<span style="color:var(--moss);font-size:0.7rem;">✓ Usada</span>' : ""}
-        </span>
-        <span class="closing-tag">${escapeHtml(technique || "Cierre comercial")}</span>
-      </div>
-      <div class="wa-preview" data-preview="${escapeHtml(msg.id)}-${optNum}">${renderWhatsAppHtml(text)}</div>
-      <div class="option-box-foot">
-        <button class="btn btn-primary" data-action="copy" data-msg-id="${escapeHtml(msg.id)}" data-opt="${optNum}" type="button">📋 Copiar WhatsApp</button>
-        <a class="btn btn-wa" href="${escapeHtml(waHref)}" target="_blank" rel="noopener" data-action="mark-used" data-msg-id="${escapeHtml(msg.id)}" data-opt="${optNum}">Enviar WA ↗</a>
-        <button class="btn" data-action="mark-used" data-msg-id="${escapeHtml(msg.id)}" data-opt="${optNum}" type="button">${isUsed ? "✓ Elegida" : "Marcar usada"}</button>
-        <button class="btn" data-action="edit-opt" data-msg-id="${escapeHtml(msg.id)}" data-opt="${optNum}" type="button">✏️ Editar</button>
-        ${qInfo.longLines > 0 ? `<span class="quote-check-tag" title="Bloques >20 palabras con formato > ">&gt; ${qInfo.quotedLongLines}/${qInfo.longLines}</span>` : ""}
-      </div>
-    </div>`;
-  }
-
-  function renderChatStream() {
-    const stream = $("chatStream");
-    const client = getActiveClient();
-
-    if (!client) {
-      stream.innerHTML = `<div class="empty-chat-card">
-        <h2>Crea tu primer cliente por celular</h2>
-        <p>Cada conversación queda guardada con el número celular como ID único para conservar memoria completa, historial de cierres y coherencia en cada seguimiento.</p>
-        <button id="btnEmptyCreateClient" class="btn btn-primary" type="button">＋ Crear cliente ahora</button>
-      </div>`;
-      const btn = $("btnEmptyCreateClient");
-      if (btn) btn.addEventListener("click", openNewClientModal);
-      return;
-    }
-
-    const proj = DATA.getProjectById(client.projectId);
+    const msgContainer = $("chatMessages");
     const msgs = client.messages || [];
 
     if (!msgs.length) {
-      stream.innerHTML = `<div class="empty-chat-card">
-        <h2>Chat listo · 📱 ${escapeHtml(STORAGE.formatPhoneDisplay(client.phone))}</h2>
-        <p>Proyecto activo: <strong>${escapeHtml(proj.name)}</strong>. Pega abajo lo que escribió el cliente, adjunta o pega una captura de WhatsApp (<code>Ctrl+V</code>) o usa un atajo rápido para generar tus 2 opciones listas para copiar.</p>
+      msgContainer.innerHTML = `<div class="chat-system-pill">
+        🔒 Memoria iniciada para <strong>${escapeHtml(STORAGE.formatPhoneDisplay(client.phone))}</strong> (${escapeHtml(proj.name)}).<br/>
+        Escribe abajo lo que habló el cliente o sube una captura de pantalla para generar tus respuestas listas para copiar.
       </div>`;
       return;
     }
 
-    stream.innerHTML = msgs
+    msgContainer.innerHTML = msgs
       .map((m) => {
-        if (m.role === "client") {
-          return `<article class="turn-client">
-            <div class="turn-meta">
-              <span>📩 Encaje / Mensaje del cliente</span>
-              <span>${escapeHtml(formatRelativeTime(m.createdAt))}</span>
+        if (m.role === "client" || m.role === "feedback") {
+          const isFb = m.role === "feedback";
+          return `<article class="bubble-out ${isFb ? "is-feedback" : ""}">
+            <div class="bubble-label">
+              <span>${isFb ? "🧠 Registro de avance" : "📩 Cliente / Encaje"}</span>
+              <span>${escapeHtml(formatWaListTime(m.createdAt))}</span>
             </div>
-            ${m.text ? `<div class="turn-body-text">${escapeHtml(m.text)}</div>` : ""}
-            ${m.imageDataUrl ? `<img class="turn-screenshot-thumb" src="${m.imageDataUrl}" data-lightbox="${m.imageDataUrl}" alt="Captura del cliente" />` : m.hadImage ? `<div class="field-hint" style="color:#d8d2c4;margin-top:4px;">[Captura adjuntada en sesión anterior]</div>` : ""}
+            ${m.text ? `<div class="bubble-text">${escapeHtml(m.text)}</div>` : ""}
+            ${m.imageDataUrl ? `<img class="bubble-img" src="${m.imageDataUrl}" data-lightbox="${m.imageDataUrl}" alt="Captura de chat" />` : m.hadImage ? `<div class="hint">[Captura previa]</div>` : ""}
           </article>`;
         }
 
-        if (m.role === "feedback") {
-          return `<article class="turn-feedback">
-            <div class="turn-meta">
-              <span>🧠 Retroalimentación de ${escapeHtml(appState.matrix.advisorName)}</span>
-              <span>${escapeHtml(formatRelativeTime(m.createdAt))}</span>
+        // Burbuja del Asistente (pestañas compactas móviles: Opción 1 | Opción 2 | Recordación | Gráficos)
+        const activeBTab = bubbleTabState[m.id] || (m.mode === "reminder" ? "rem" : "opt1");
+        let bodyHtml = "";
+        let copyText = m.option1 || "";
+        let copyLabel = "📋 Copiar Opción 1";
+        let copyOptNum = 1;
+
+        if (activeBTab === "opt1") {
+          copyText = m.option1 || "";
+          copyLabel = "📋 Copiar Opción 1";
+          copyOptNum = 1;
+          const q = ENGINE.analyzeQuoteRule(copyText);
+          bodyHtml = `<div class="bubble-tech-meta">
+              <span class="tech-pill">${escapeHtml(m.closingTechnique1 || "Cierre")}</span>
+              <span class="hint">${escapeHtml(m.engineUsed || "Asistente")}${q.longLines ? ` · &gt; ${q.quotedLongLines}/${q.longLines}` : ""}</span>
             </div>
-            <div class="turn-body-text">${escapeHtml(m.text)}</div>
-          </article>`;
+            <div class="wa-copy-render">${renderWhatsAppHtml(copyText)}</div>`;
+        } else if (activeBTab === "opt2") {
+          copyText = m.option2 || "";
+          copyLabel = "📋 Copiar Opción 2";
+          copyOptNum = 2;
+          const q = ENGINE.analyzeQuoteRule(copyText);
+          bodyHtml = `<div class="bubble-tech-meta">
+              <span class="tech-pill">${escapeHtml(m.closingTechnique2 || "Cierre alternativo")}</span>
+              <span class="hint">${escapeHtml(m.engineUsed || "Asistente")}${q.longLines ? ` · &gt; ${q.quotedLongLines}/${q.longLines}` : ""}</span>
+            </div>
+            <div class="wa-copy-render">${renderWhatsAppHtml(copyText)}</div>`;
+        } else if (activeBTab === "rem") {
+          copyText = m.reminder || "";
+          copyLabel = "📋 Copiar Recordación";
+          copyOptNum = 0;
+          bodyHtml = `<div class="bubble-tech-meta">
+              <span class="tech-pill">🔔 Recordación de cita + compromiso</span>
+            </div>
+            <div class="wa-copy-render">${renderWhatsAppHtml(copyText)}</div>`;
+        } else {
+          copyText = m.option1 || "";
+          copyLabel = "📋 Copiar Opción 1";
+          copyOptNum = 1;
+          const recs = (m.graphicRecommendations || []).map((r) => `<li>${escapeHtml(r)}</li>`).join("");
+          const links = [];
+          if (proj.media?.planoPdf) links.push(`<a class="resource-chip" href="${escapeHtml(proj.media.planoPdf)}" target="_blank" rel="noopener">📐 Plano PDF</a>`);
+          if (proj.media?.fotosAereas?.[0]) links.push(`<a class="resource-chip" href="${escapeHtml(proj.media.fotosAereas[0])}" target="_blank" rel="noopener">🚁 Foto aérea</a>`);
+          if (proj.media?.vista360?.[0]?.startsWith("http")) links.push(`<a class="resource-chip" href="${escapeHtml(proj.media.vista360[0])}" target="_blank" rel="noopener">🌐 360°</a>`);
+          if (proj.mapsUrl) links.push(`<a class="resource-chip" href="${escapeHtml(proj.mapsUrl)}" target="_blank" rel="noopener">📍 GPS</a>`);
+          links.push(`<a class="resource-chip" href="${escapeHtml(DATA.GROKME_BASE)}" target="_blank" rel="noopener">🎓 grok.me</a>`);
+
+          bodyHtml = `<ul style="margin:0 0 8px;padding-left:18px;font-size:0.8rem;color:var(--ink-soft);">${recs}</ul>
+            <div class="status-box ok" style="margin-bottom:8px;font-size:0.76rem;"><strong>📌 capacitacion.grok.me:</strong> ${escapeHtml(m.grokmeTips || "")}</div>
+            ${m.tacticalNote ? `<div class="hint" style="margin-bottom:8px;"><strong>🎯 Nota:</strong> ${escapeHtml(m.tacticalNote)}</div>` : ""}
+            <div class="resource-chips">${links.join("")}</div>`;
         }
 
-        // Respuesta dual del asistente
-        const reminderWa = STORAGE.buildWhatsAppUrl(client.phone, m.reminder || "");
-        const recList = (m.graphicRecommendations || [])
-          .map((item) => `<li>${escapeHtml(item)}</li>`)
-          .join("");
-
+        const waDirectHref = STORAGE.buildWhatsAppUrl(client.phone, copyText);
         const outcomes = [
           { id: "respondio", label: "Respondió" },
           { id: "agendo", label: "Agendó cita" },
-          { id: "asistio", label: "Asistió" },
-          { id: "cerro", label: "Cerró venta" },
-          { id: "objecion", label: "Objeción" },
-          { id: "sin_respuesta", label: "Sin respuesta" }
+          { id: "asistio", label: "Fue a terreno" },
+          { id: "cerro", label: "Cerró 🏆" },
+          { id: "objecion", label: "Objeción" }
         ];
 
-        const resourceButtons = [];
-        if (proj.media?.planoPdf) {
-          resourceButtons.push(`<a class="resource-chip" href="${escapeHtml(proj.media.planoPdf)}" target="_blank" rel="noopener">📐 Plano PDF</a>`);
-        }
-        if (proj.media?.fotosAereas?.[0]) {
-          resourceButtons.push(`<a class="resource-chip" href="${escapeHtml(proj.media.fotosAereas[0])}" target="_blank" rel="noopener">🚁 Foto aérea</a>`);
-        }
-        if (proj.media?.vista360?.[0]?.startsWith("http")) {
-          resourceButtons.push(`<a class="resource-chip" href="${escapeHtml(proj.media.vista360[0])}" target="_blank" rel="noopener">🌐 Vista 360°</a>`);
-        }
-        if (proj.mapsUrl) {
-          resourceButtons.push(`<a class="resource-chip" href="${escapeHtml(proj.mapsUrl)}" target="_blank" rel="noopener">📍 GPS</a>`);
-        }
-        resourceButtons.push(`<a class="resource-chip" href="${escapeHtml(DATA.GROKME_BASE)}" target="_blank" rel="noopener">🎓 capacitacion.grok.me</a>`);
-
-        return `<article class="turn-assistant" data-turn-id="${escapeHtml(m.id)}">
-          <div class="assistant-head">
-            <span class="engine-badge">✨ ${escapeHtml(m.engineUsed || "Asistente Maruz")}</span>
-            <span style="font-size:0.72rem;color:var(--ink-muted);">${escapeHtml(formatRelativeTime(m.createdAt))}</span>
+        return `<article class="bubble-in" data-msg-id="${escapeHtml(m.id)}">
+          ${m.fallbackWarning ? `<div style="background:#fef3c7;color:#92400e;font-size:0.73rem;padding:6px 10px;">⚠️ ${escapeHtml(m.fallbackWarning)}</div>` : ""}
+          <div class="bubble-in-tabs">
+            <button class="btab ${activeBTab === "opt1" ? "active" : ""}" data-btab="opt1" data-msg-id="${escapeHtml(m.id)}" type="button">Opción 1${m.usedOption === 1 ? " ✓" : ""}</button>
+            <button class="btab ${activeBTab === "opt2" ? "active" : ""}" data-btab="opt2" data-msg-id="${escapeHtml(m.id)}" type="button">Opción 2${m.usedOption === 2 ? " ✓" : ""}</button>
+            <button class="btab ${activeBTab === "rem" ? "active" : ""}" data-btab="rem" data-msg-id="${escapeHtml(m.id)}" type="button">🔔 Recordación</button>
+            <button class="btab ${activeBTab === "graf" ? "active" : ""}" data-btab="graf" data-msg-id="${escapeHtml(m.id)}" type="button">🎨 Gráficos</button>
           </div>
-          ${m.fallbackWarning ? `<div class="warning-banner">⚠️ ${escapeHtml(m.fallbackWarning)}</div>` : ""}
-
-          <div class="options-grid">
-            ${renderOptionBox(m, 1, client)}
-            ${renderOptionBox(m, 2, client)}
+          <div class="bubble-in-body">${bodyHtml}</div>
+          <div class="bubble-copy-bar">
+            <button class="btn-copy-main" data-copy-msg="${escapeHtml(m.id)}" data-copy-opt="${copyOptNum}" type="button">${copyLabel}</button>
+            <a class="btn-wa-send" href="${escapeHtml(waDirectHref)}" target="_blank" rel="noopener">WA ↗</a>
           </div>
-
-          <div class="extras-grid">
-            <details class="extra-panel" open>
-              <summary>
-                <span>🎨 Anotaciones y Contenido Gráfico (${escapeHtml(proj.name)})</span>
-                <span>▾</span>
-              </summary>
-              <div class="extra-panel-body">
-                <ul class="graphic-list">${recList}</ul>
-                <div class="grokme-note"><strong>📌 capacitacion.grok.me:</strong> ${escapeHtml(m.grokmeTips || "")}</div>
-                ${m.tacticalNote ? `<div style="font-size:0.75rem;color:var(--ink-muted);margin-bottom:8px;"><strong>🎯 Calibración:</strong> ${escapeHtml(m.tacticalNote)}</div>` : ""}
-                <div class="resource-chips">${resourceButtons.join("")}</div>
-              </div>
-            </details>
-
-            <details class="extra-panel" ${m.mode === "reminder" ? "open" : ""}>
-              <summary>
-                <span>🔔 Mensaje de Recordación de Cita</span>
-                <span>▾</span>
-              </summary>
-              <div class="extra-panel-body">
-                <div class="wa-preview" style="padding:0 0 10px;">${renderWhatsAppHtml(m.reminder || "")}</div>
-                <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button class="btn btn-primary" data-action="copy-reminder" data-msg-id="${escapeHtml(m.id)}" type="button">📋 Copiar recordación</button>
-                  <a class="btn btn-wa" href="${escapeHtml(reminderWa)}" target="_blank" rel="noopener">Enviar recordación WA ↗</a>
-                </div>
-              </div>
-            </details>
-          </div>
-
-          <div class="calibration-bar">
-            <div class="outcome-chips">
-              <span class="outcome-label">Resultado:</span>
-              ${outcomes
-                .map(
-                  (o) =>
-                    `<button class="outcome-btn ${m.outcome === o.id ? "active" : ""}" data-action="set-outcome" data-msg-id="${escapeHtml(m.id)}" data-outcome="${o.id}" type="button">${o.label}</button>`
-                )
-                .join("")}
-            </div>
-            <div class="feedback-inline-form">
-              <input type="text" data-feedback-input="${escapeHtml(m.id)}" value="${escapeHtml(m.feedbackNote || "")}" placeholder="Nota de aprendizaje (ej: le gustó cuota $300k)..." />
-              <button class="btn" data-action="save-feedback-note" data-msg-id="${escapeHtml(m.id)}" type="button" style="padding:5px 9px;">Guardar</button>
-            </div>
+          <div class="bubble-outcomes">
+            ${outcomes
+              .map(
+                (o) =>
+                  `<button class="out-pill ${m.outcome === o.id ? "active" : ""}" data-set-outcome="${o.id}" data-msg-id="${escapeHtml(m.id)}" type="button">${o.label}</button>`
+              )
+              .join("")}
           </div>
         </article>`;
       })
       .join("");
 
-    stream.scrollTop = stream.scrollHeight;
+    msgContainer.scrollTop = msgContainer.scrollHeight;
   }
 
-  function renderAll() {
-    renderClientList();
-    renderActiveHeaderAndInspector();
-    renderChatStream();
-    updateAiStatusBadge();
-  }
+  /* ==================== GENERACIÓN DE RESPUESTA DENTRO DEL CHAT ==================== */
 
-  /* ==================== GENERACIÓN DE RESPUESTAS ==================== */
-
-  async function handleGenerate(overrideText = null, overrideMode = null) {
+  async function sendInActiveChat(overrideText = null, mode = "client") {
     if (isGenerating) return;
-    let client = getActiveClient();
-    if (!client) {
-      openNewClientModal();
-      showToast("Primero crea un cliente con su número celular.");
-      return;
-    }
+    const client = getClientById(openChatClientId);
+    if (!client) return;
 
-    const inputEl = $("inputComposer");
+    const inputEl = $("inputChatComposer");
     const rawText = overrideText !== null ? overrideText : inputEl.value.trim();
-    const mode = overrideMode || composerMode;
 
     if (!rawText && !stagedImageDataUrl && mode !== "reminder") {
-      showToast("Escribe el mensaje del cliente, pega una captura o elige un atajo.");
+      showToast("Escribe lo que habló el cliente o adjunta una captura.");
       inputEl.focus();
       return;
     }
 
-    // Detectar si el texto menciona otro proyecto para facilitar coherencia
     if (rawText) {
       const detected = DATA.detectProjectFromText(rawText, client.projectId);
       if (detected && detected.id !== client.projectId) {
@@ -499,29 +750,29 @@
       }
     }
 
-    const imageSnapshot = stagedImageDataUrl;
+    const imgCopy = stagedImageDataUrl;
     const nowIso = new Date().toISOString();
 
-    if (mode !== "reminder" || rawText || imageSnapshot) {
+    if (mode !== "reminder" || rawText || imgCopy) {
       client.messages.push({
         id: `msg_${Date.now()}_u`,
         role: mode === "feedback" ? "feedback" : "client",
-        text: rawText || (mode === "reminder" ? "Generar mensaje de recordación de cita." : ""),
-        imageDataUrl: imageSnapshot || null,
+        text: rawText || (mode === "reminder" ? "Generar recordación de cita." : ""),
+        imageDataUrl: imgCopy || null,
         createdAt: nowIso
       });
     }
 
     inputEl.value = "";
+    inputEl.style.height = "auto";
     clearStagedImage();
     client.updatedAt = nowIso;
     persist();
-    renderAll();
+    renderChatView();
 
     isGenerating = true;
-    const genBtn = $("btnGenerateResponse");
-    genBtn.disabled = true;
-    $("btnGenerateLabel").textContent = "Generando...";
+    $("btnChatSend").disabled = true;
+    $("btnChatSend").textContent = "…";
 
     try {
       const proj = DATA.getProjectById(client.projectId);
@@ -532,13 +783,14 @@
         aiConfig,
         userInput: rawText,
         mode,
-        imageDataUrl: imageSnapshot,
+        imageDataUrl: imgCopy,
         allClients: appState.clients,
         cloudflareAvailable: cloudHealth.ai
       });
 
-      const assistantMsg = {
-        id: `msg_${Date.now()}_a`,
+      const msgId = `msg_${Date.now()}_a`;
+      client.messages.push({
+        id: msgId,
         role: "assistant",
         mode,
         engineUsed: res.engineUsed,
@@ -555,67 +807,169 @@
         outcome: null,
         feedbackNote: "",
         createdAt: new Date().toISOString()
-      };
+      });
 
-      client.messages.push(assistantMsg);
-      if (res.suggestedStage && client.stage === "nuevo") {
-        client.stage = res.suggestedStage;
+      if (mode === "reminder") bubbleTabState[msgId] = "rem";
+      if (res.suggestedStage === "cita_programada" && client.stage === "contacto") {
+        client.stage = "cita_programada";
       }
       client.updatedAt = new Date().toISOString();
       persist();
-      renderAll();
-      showToast(`Listo con ${res.engineUsed}`);
+      renderChatView();
+      renderAllMainViews();
     } catch (err) {
-      showToast(`Error generando respuesta: ${err.message}`);
+      showToast(`Error: ${err.message}`);
     } finally {
       isGenerating = false;
-      genBtn.disabled = false;
-      $("btnGenerateLabel").textContent = "Generar 2 opciones";
+      $("btnChatSend").disabled = false;
+      $("btnChatSend").textContent = "➤";
     }
   }
 
-  /* ==================== CAPTURAS DE PANTALLA (CTRL+V / ARCHIVO) ==================== */
+  /* ==================== CAPTURAS DE PANTALLA ==================== */
 
-  async function stageImageFile(file) {
+  async function stageImage(file) {
     if (!file || !file.type.startsWith("image/")) return;
     try {
       stagedImageDataUrl = await STORAGE.compressImageFile(file);
-      $("stagedImagePreview").src = stagedImageDataUrl;
-      $("stagedImageBar").style.display = "flex";
-      showToast("Captura lista para analizar.");
+      $("stagedImgPreview").src = stagedImageDataUrl;
+      $("stagedImgStrip").style.display = "flex";
+      showToast("Captura lista.");
     } catch {
-      showToast("No se pudo procesar la captura.");
+      showToast("No se pudo leer la captura.");
     }
   }
 
   function clearStagedImage() {
     stagedImageDataUrl = null;
-    $("stagedImageBar").style.display = "none";
-    $("stagedImagePreview").removeAttribute("src");
-    $("inputScreenshotFile").value = "";
+    $("stagedImgStrip").style.display = "none";
+    $("stagedImgPreview").removeAttribute("src");
+    $("inputChatScreenshot").value = "";
   }
 
-  /* ==================== MODALES ==================== */
+  /* ==================== BUSCADOR / CREADOR (+) ==================== */
 
-  function openModal(id) {
-    $(id).classList.add("open");
+  function populateProjectSelect(el, selectedId = "shalom") {
+    el.innerHTML = DATA.PROJECTS.map(
+      (p) =>
+        `<option value="${escapeHtml(p.id)}" ${p.id === selectedId ? "selected" : ""}>${p.featured ? "★ " : ""}${p.num} · ${escapeHtml(p.name)}</option>`
+    ).join("");
   }
 
-  function closeModal(id) {
-    $(id).classList.remove("open");
+  function populateStageSelect(el, selectedId = "contacto") {
+    el.innerHTML = DATA.STAGES.map(
+      (s) => `<option value="${escapeHtml(s.id)}" ${s.id === selectedId ? "selected" : ""}>${escapeHtml(s.label)}</option>`
+    ).join("");
   }
 
-  function openNewClientModal() {
-    populateProjectSelect($("ncProject"), "shalom");
-    $("ncPhone").value = "";
-    $("ncName").value = "";
-    $("ncFirstMessage").value = "";
-    $("ncTransport").value = "por_definir";
-    openModal("modalNewClient");
-    setTimeout(() => $("ncPhone").focus(), 60);
+  function openAddOrFindSheet() {
+    populateProjectSelect($("selectNewClientProject"), "shalom");
+    $("inputPhoneFindOrCreate").value = "";
+    $("inputNewClientName").value = "";
+    $("inputNewClientMsg").value = "";
+    updatePhoneMatches("");
+    openSheet("sheetAddOrFind");
+    setTimeout(() => $("inputPhoneFindOrCreate").focus(), 80);
   }
 
-  function openAiConfigModal() {
+  function updatePhoneMatches(rawVal) {
+    const norm = STORAGE.normalizePhoneId(rawVal);
+    const matchesBox = $("phoneLiveMatches");
+    const extraFields = $("newClientExtraFields");
+    const submitBtn = $("btnSubmitPhone");
+
+    if (!norm) {
+      matchesBox.innerHTML = "";
+      extraFields.style.display = "flex";
+      submitBtn.textContent = "＋ Crear y abrir chat";
+      return;
+    }
+
+    const exact = appState.clients.find((c) => c.id === norm);
+    const partials = appState.clients.filter((c) => c.phone.includes(norm)).slice(0, 4);
+
+    if (exact) {
+      extraFields.style.display = "none";
+      submitBtn.textContent = `💬 Abrir chat existente (${STORAGE.formatPhoneDisplay(exact.phone)})`;
+    } else {
+      extraFields.style.display = "flex";
+      submitBtn.textContent = `＋ Crear chat ${STORAGE.formatPhoneDisplay(norm)}`;
+    }
+
+    matchesBox.innerHTML = partials
+      .map((c) => {
+        const proj = DATA.getProjectById(c.projectId);
+        const st = getStageObj(c.stage);
+        return `<button class="match-item" type="button" data-jump-client="${escapeHtml(c.id)}">
+          <div>
+            <strong style="font-family:var(--font-mono);">📱 ${escapeHtml(STORAGE.formatPhoneDisplay(c.phone))}</strong>
+            <div class="hint">${c.name ? escapeHtml(c.name) + " · " : ""}${escapeHtml(proj.name)} · ${escapeHtml(st.short)}</div>
+          </div>
+          <span class="mini-tag is-proj">Abrir ›</span>
+        </button>`;
+      })
+      .join("");
+  }
+
+  /* ==================== SHEET LONG-PRESS (CAMBIAR ETAPA / CITA / ELIMINAR) ==================== */
+
+  function openLongPressSheet(clientId) {
+    const client = getClientById(clientId);
+    if (!client) return;
+    longPressClientId = client.id;
+    if (navigator.vibrate) navigator.vibrate(25);
+
+    $("titleLongPress").textContent = `📱 ${STORAGE.formatPhoneDisplay(client.phone)}`;
+    $("lpApptDate").value = client.appointmentDate || ALERTS.getBogotaNowParts(new Date()).dateStr;
+    $("lpApptSlot").value = client.appointmentSlot || "4:00 p.m.";
+    $("btnLpWhatsApp").href = STORAGE.buildWhatsAppUrl(client.phone);
+
+    $("lpStageGrid").innerHTML = DATA.STAGES.map(
+      (s) => `<button class="stage-pick-btn ${client.stage === s.id ? "active" : ""}" data-lp-stage="${escapeHtml(s.id)}" type="button">
+        <span style="width:10px;height:10px;border-radius:50%;background:${s.color};flex-shrink:0;"></span>
+        <span>${escapeHtml(s.label)}</span>
+      </button>`
+    ).join("");
+
+    openSheet("sheetLongPress");
+  }
+
+  /* ==================== SHEET FICHA DEL CLIENTE ==================== */
+
+  function openClientInfoSheet() {
+    const client = getClientById(openChatClientId);
+    if (!client) return;
+    const proj = DATA.getProjectById(client.projectId);
+
+    $("titleClientInfo").textContent = `📱 ${STORAGE.formatPhoneDisplay(client.phone)}`;
+    $("ciName").value = client.name || "";
+    populateProjectSelect($("ciProject"), client.projectId || "shalom");
+    populateStageSelect($("ciStage"), client.stage || "contacto");
+    $("ciTransport").value = client.transport || "por_definir";
+    $("ciApptDate").value = client.appointmentDate || "";
+    $("ciApptSlot").value = client.appointmentSlot || "";
+    $("ciNotes").value = client.notes || "";
+
+    const offersHtml = (proj.ofertas || [])
+      .map((o) => `<div>• <strong>${escapeHtml(o.label)}:</strong> ${escapeHtml(o.resumen)}</div>`)
+      .join("");
+    $("ciProjectCard").innerHTML = `<strong>🏡 ${escapeHtml(proj.name)} (${escapeHtml(proj.vereda)})</strong>${offersHtml}`;
+
+    const links = [];
+    if (proj.media?.planoPdf) links.push(`<a class="resource-chip" href="${escapeHtml(proj.media.planoPdf)}" target="_blank" rel="noopener">📐 Plano PDF</a>`);
+    if (proj.media?.fotosAereas?.[0]) links.push(`<a class="resource-chip" href="${escapeHtml(proj.media.fotosAereas[0])}" target="_blank" rel="noopener">🚁 Foto aérea</a>`);
+    if (proj.media?.vista360?.[0]?.startsWith("http")) links.push(`<a class="resource-chip" href="${escapeHtml(proj.media.vista360[0])}" target="_blank" rel="noopener">🌐 Vista 360°</a>`);
+    if (proj.mapsUrl) links.push(`<a class="resource-chip" href="${escapeHtml(proj.mapsUrl)}" target="_blank" rel="noopener">📍 Google Maps</a>`);
+    links.push(`<a class="resource-chip" href="${escapeHtml(DATA.GROKME_BASE)}" target="_blank" rel="noopener">🎓 capacitacion.grok.me</a>`);
+    links.push(`<a class="resource-chip" href="${escapeHtml(DATA.ATLAS_URL)}#proyecto=${escapeHtml(proj.id)}" target="_blank" rel="noopener">🗺️ Atlas Maruz</a>`);
+    $("ciMediaLinks").innerHTML = links.join("");
+
+    openSheet("sheetClientInfo");
+  }
+
+  /* ==================== SHEETS HERRAMIENTAS (IA, PORTAFOLIO, CIERRES, MATRIZ) ==================== */
+
+  function openAiSheet() {
     $("aiProviderSelect").value = aiConfig.provider || "auto";
     $("aiApiKeyInput").value = aiConfig.apiKey || "";
     $("aiApiKeyInput").type = "password";
@@ -624,121 +978,321 @@
     $("aiCustomEndpoint").value = aiConfig.customEndpoint || "";
     $("chkEnforceQuoteRule").checked = aiConfig.enforceQuoteRule !== false;
     $("inputSyncRoomKey").value = aiConfig.syncRoomKey || "";
+    $("customEndpointWrap").style.display = $("aiProviderSelect").value === "custom" ? "flex" : "none";
 
-    const healthBox = $("cfHealthBox");
+    const box = $("cfHealthBox");
     if (cloudHealth.ok) {
-      healthBox.className = "status-box ok";
-      healthBox.innerHTML = `<strong>✅ Conectado a Cloudflare Workers</strong> · Workers AI nativa: <strong>${cloudHealth.ai ? "ACTIVA (sin API Key)" : "inactiva"}</strong> · Sincronización KV: <strong>${cloudHealth.kv ? "ACTIVA" : "opcional (desactivada)"}</strong>.`;
+      box.className = "status-box ok";
+      box.innerHTML = `<strong>✅ Cloudflare Workers activo</strong> · Workers AI nativa: <strong>${cloudHealth.ai ? "ON" : "OFF"}</strong> · KV Sync: <strong>${cloudHealth.kv ? "ON" : "Opcional"}</strong>.`;
     } else {
-      healthBox.className = "status-box";
-      healthBox.innerHTML = `<strong>ℹ️ Modo estático / local o GitHub Pages</strong> · Puedes pegar tu <strong>API Key</strong> (Gemini/OpenAI/Groq) para IA completa con lectura de capturas, usar el <strong>Motor Nativo Maruz</strong> sin clave, o desplegar en <strong>Cloudflare Workers</strong> para activar Workers AI gratis.`;
+      box.className = "status-box";
+      box.innerHTML = `<strong>ℹ️ Modo GitHub Pages / Local</strong> · Pega tu API Key (Gemini/OpenAI/Groq) para IA completa con lectura de capturas, usa el Motor Nativo sin clave, o conéctalo en Cloudflare Workers.`;
     }
-    toggleAiConfigFields();
-    openModal("modalAiConfig");
+    openSheet("sheetAiConfig");
   }
 
-  function toggleAiConfigFields() {
-    const p = $("aiProviderSelect").value;
-    $("customEndpointGroup").style.display = p === "custom" ? "flex" : "none";
-  }
-
-  function openMatrixModal() {
-    $("mxAdvisorName").value = appState.matrix.advisorName || "";
-    $("mxOfficeAddress").value = appState.matrix.officeAddress || "";
-    $("mxShalomHighlight").value = appState.matrix.shalomHighlight || "";
-    $("mxMasterRules").value = appState.matrix.masterRules || "";
-    openModal("modalMatrix");
-  }
-
-  function renderPortfolioGrid(filterText = "") {
-    const q = filterText.trim().toLowerCase();
-    const list = DATA.PROJECTS.filter((p) => {
-      if (!q) return true;
-      return (
-        p.name.toLowerCase().includes(q) ||
-        p.vereda.toLowerCase().includes(q) ||
-        p.category.toLowerCase().includes(q) ||
-        p.num.includes(q)
-      );
-    });
-
-    $("portfolioGrid").innerHTML = list
+  function renderPortfolioList(q = "") {
+    const norm = q.trim().toLowerCase();
+    const list = DATA.PROJECTS.filter(
+      (p) =>
+        !norm ||
+        p.name.toLowerCase().includes(norm) ||
+        p.vereda.toLowerCase().includes(norm) ||
+        p.category.toLowerCase().includes(norm)
+    );
+    $("portfolioList").innerHTML = list
       .map((p) => {
-        const firstOffer = p.ofertas?.[0]?.resumen || "Consultar en oficina";
-        return `<div class="proj-card ${p.featured ? "featured" : ""}">
-          <div class="proj-card-head">
-            <strong>${escapeHtml(p.name)}</strong>
-            <span class="proj-num">#${p.num} · ${escapeHtml(p.category)}</span>
+        const resumen = p.ofertas?.[0]?.resumen || "Consultar en oficina";
+        return `<div class="status-box" style="display:flex;flex-direction:column;gap:5px;">
+          <div style="display:flex;justify-content:space-between;gap:8px;">
+            <strong>#${p.num} · ${escapeHtml(p.name)}</strong>
+            <span class="mini-tag is-proj">${escapeHtml(p.category)}</span>
           </div>
-          <div style="font-size:0.75rem;color:var(--ink-muted);">${escapeHtml(p.vereda)} · ${escapeHtml(p.area)}</div>
-          <div style="font-size:0.77rem;color:var(--ink-soft);flex:1;">${escapeHtml(firstOffer)}</div>
+          <div class="hint">${escapeHtml(p.vereda)} · ${escapeHtml(p.area)}</div>
+          <div style="font-size:0.78rem;">${escapeHtml(resumen)}</div>
           <div class="resource-chips">
             ${p.media?.planoPdf ? `<a class="resource-chip" href="${escapeHtml(p.media.planoPdf)}" target="_blank" rel="noopener">📐 Plano</a>` : ""}
-            ${p.mapsUrl ? `<a class="resource-chip" href="${escapeHtml(p.mapsUrl)}" target="_blank" rel="noopener">📍 Mapa</a>` : ""}
-            <button class="resource-chip" data-assign-project="${escapeHtml(p.id)}" type="button" style="cursor:pointer;background:var(--ink);color:#fffcf7;border-color:var(--ink);">Usar en chat</button>
+            ${p.mapsUrl ? `<a class="resource-chip" href="${escapeHtml(p.mapsUrl)}" target="_blank" rel="noopener">📍 GPS</a>` : ""}
+            ${openChatClientId ? `<button class="resource-chip" data-assign-proj="${escapeHtml(p.id)}" type="button" style="background:var(--wa-green);color:#fff;border-color:var(--wa-green);cursor:pointer;">Asignar a este chat</button>` : ""}
           </div>
         </div>`;
       })
       .join("");
   }
 
-  function openPortfolioModal() {
-    $("inputPortfolioSearch").value = "";
-    renderPortfolioGrid("");
-    openModal("modalPortfolio");
-  }
-
-  function openCalibrationModal() {
+  function openCalibrationSheet() {
     const learning = ENGINE.buildLearningSummary(appState.clients);
-    const totalClients = appState.clients.length;
-    const citas = appState.clients.filter((c) => ["cita_agendada", "visito", "negociacion", "cerrado"].includes(c.stage)).length;
-    const cerrados = appState.clients.filter((c) => c.stage === "cerrado").length;
-
-    $("calibrationKpis").innerHTML = `
-      <div class="kpi-box"><strong>${totalClients}</strong><span>Clientes (ID celular)</span></div>
-      <div class="kpi-box"><strong>${learning.responseIndex}%</strong><span>Índice de respuesta (${learning.totalPositive}/${learning.totalRated})</span></div>
-      <div class="kpi-box"><strong>${citas}</strong><span>Citas / Visitas</span></div>
-      <div class="kpi-box"><strong>${cerrados}</strong><span>Ventas cerradas</span></div>
-    `;
-
-    if (learning.ranked.length) {
-      $("calibrationRanking").className = "status-box ok";
-      $("calibrationRanking").innerHTML =
-        `<strong>🧠 Técnicas de cierre mejor calibradas en tu operación:</strong><br/>` +
+    $("calibSummary").className = learning.ranked.length ? "status-box ok" : "status-box";
+    $("calibSummary").innerHTML = learning.ranked.length
+      ? `<strong>📈 Índice de respuesta: ${learning.responseIndex}% (${learning.totalPositive}/${learning.totalRated})</strong><br/>` +
         learning.ranked
-          .slice(0, 5)
-          .map((r) => `• <strong>${escapeHtml(r.name)}</strong>: ${r.rate}% respuesta (${r.positive}/${r.total}, ${r.appointments} citas)`)
-          .join("<br/>");
-    } else {
-      $("calibrationRanking").className = "status-box";
-      $("calibrationRanking").innerHTML =
-        `Marca el resultado debajo de cada respuesta (<em>Respondió, Agendó cita, Asistió, Cerró venta</em>) para calibrar automáticamente qué cierres te generan mayor conversión.`;
-    }
+          .slice(0, 4)
+          .map((r) => `• ${escapeHtml(r.name)}: ${r.rate}% (${r.appointments} citas)`)
+          .join("<br/>")
+      : `Marca los botones de resultado debajo de cada respuesta en los chats para calibrar automáticamente tus cierres más efectivos.`;
 
-    $("closings14Grid").innerHTML = DATA.CLOSINGS_14.map(
-      (c) => `<div class="closing-item">
+    $("closings14List").innerHTML = DATA.CLOSINGS_14.map(
+      (c) => `<div class="status-box">
         <strong>#${c.num} · ${escapeHtml(c.name)}</strong>
-        <span>${escapeHtml(c.short)}</span>
-        <em>"${escapeHtml(c.example)}"</em>
+        <div style="font-size:0.78rem;margin:2px 0;">${escapeHtml(c.short)}</div>
+        <div class="hint" style="color:var(--wa-green-dark);">"${escapeHtml(c.example)}"</div>
       </div>`
     ).join("");
-
-    openModal("modalCalibration");
+    openSheet("sheetCalibration");
   }
 
-  /* ==================== CLOUDFLARE KV SYNC Y BACKUP JSON ==================== */
+  function openMatrixSheet() {
+    $("mxAdvisorName").value = appState.matrix.advisorName || "";
+    $("mxOfficeAddress").value = appState.matrix.officeAddress || "";
+    $("mxShalomHighlight").value = appState.matrix.shalomHighlight || "";
+    $("mxMasterRules").value = appState.matrix.masterRules || "";
+    openSheet("sheetMatrix");
+  }
 
-  async function syncCloud(direction) {
+  /* ==================== GESTOS ANDROID (SWIPE TABS + SWIPE BACK + LONG PRESS) ==================== */
+
+  function bindAndroidGestures() {
+    // 1) Botón atrás nativo de Android (popstate)
+    window.addEventListener("popstate", () => {
+      const openSheets = document.querySelectorAll(".sheet-backdrop.open");
+      if (openSheets.length) {
+        openSheets.forEach((s) => s.classList.remove("open"));
+        return;
+      }
+      if ($("lightboxWrap").classList.contains("open")) {
+        $("lightboxWrap").classList.remove("open");
+        return;
+      }
+      if (openChatClientId) {
+        closeClientChat();
+      }
+    });
+
+    // 2) Swipe izquierdo/derecho entre pestañas (Chats <-> Gantt <-> Notificaciones)
+    const vp = $("tabsViewport");
+    let tStartX = 0;
+    let tStartY = 0;
+    let tIgnore = false;
+
+    vp.addEventListener(
+      "touchstart",
+      (e) => {
+        if (openChatClientId || e.touches.length !== 1) return;
+        const target = e.target;
+        tIgnore = Boolean(target.closest(".gantt-scroll-wrap, .wa-filter-chips, input, textarea"));
+        tStartX = e.touches[0].clientX;
+        tStartY = e.touches[0].clientY;
+      },
+      { passive: true }
+    );
+
+    vp.addEventListener(
+      "touchend",
+      (e) => {
+        if (openChatClientId || tIgnore || !e.changedTouches.length) return;
+        const dx = e.changedTouches[0].clientX - tStartX;
+        const dy = e.changedTouches[0].clientY - tStartY;
+        if (Math.abs(dx) > 68 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+          const idx = TAB_ORDER.indexOf(activeTab);
+          if (dx < 0 && idx < TAB_ORDER.length - 1) switchTab(TAB_ORDER[idx + 1]);
+          if (dx > 0 && idx > 0) switchTab(TAB_ORDER[idx - 1]);
+        }
+      },
+      { passive: true }
+    );
+
+    // 3) Swipe desde borde izquierdo dentro del Chat para volver (gesto atrás Android)
+    const chatEl = $("chatView");
+    let cStartX = 0;
+    let cStartY = 0;
+    let cDragging = false;
+
+    chatEl.addEventListener(
+      "touchstart",
+      (e) => {
+        if (!openChatClientId || e.touches.length !== 1) return;
+        const x = e.touches[0].clientX;
+        if (x < 44) {
+          cStartX = x;
+          cStartY = e.touches[0].clientY;
+          cDragging = true;
+          chatEl.classList.add("swiping");
+        }
+      },
+      { passive: true }
+    );
+
+    chatEl.addEventListener(
+      "touchmove",
+      (e) => {
+        if (!cDragging) return;
+        const dx = e.touches[0].clientX - cStartX;
+        const dy = Math.abs(e.touches[0].clientY - cStartY);
+        if (dy > 60 && dx < 30) {
+          cDragging = false;
+          chatEl.classList.remove("swiping");
+          chatEl.style.transform = "";
+          return;
+        }
+        if (dx > 0) {
+          chatEl.style.transform = `translateX(${dx}px)`;
+        }
+      },
+      { passive: true }
+    );
+
+    chatEl.addEventListener(
+      "touchend",
+      (e) => {
+        if (!cDragging) return;
+        cDragging = false;
+        chatEl.classList.remove("swiping");
+        const dx = e.changedTouches[0].clientX - cStartX;
+        if (dx > 85) {
+          closeClientChat();
+        } else {
+          chatEl.style.transform = "";
+        }
+      },
+      { passive: true }
+    );
+
+    // 4) Mantener oprimido (Long Press) en cualquier fila de chat
+    const listEl = $("chatsListContainer");
+    let lpTimer = null;
+    let lpTriggered = false;
+    let lpStartX = 0;
+    let lpStartY = 0;
+
+    const startLongPress = (row, clientX, clientY) => {
+      lpTriggered = false;
+      lpStartX = clientX;
+      lpStartY = clientY;
+      row.classList.add("pressing");
+      clearTimeout(lpTimer);
+      lpTimer = setTimeout(() => {
+        lpTriggered = true;
+        row.classList.remove("pressing");
+        openLongPressSheet(row.dataset.clientId);
+      }, 480);
+    };
+
+    const cancelLongPress = (row) => {
+      clearTimeout(lpTimer);
+      if (row) row.classList.remove("pressing");
+    };
+
+    listEl.addEventListener(
+      "touchstart",
+      (e) => {
+        const row = e.target.closest(".chat-row");
+        if (!row || e.target.closest("[data-open-lp]")) return;
+        startLongPress(row, e.touches[0].clientX, e.touches[0].clientY);
+      },
+      { passive: true }
+    );
+
+    listEl.addEventListener(
+      "touchmove",
+      (e) => {
+        if (!lpTimer) return;
+        const dx = Math.abs(e.touches[0].clientX - lpStartX);
+        const dy = Math.abs(e.touches[0].clientY - lpStartY);
+        if (dx > 12 || dy > 12) {
+          cancelLongPress(e.target.closest(".chat-row"));
+        }
+      },
+      { passive: true }
+    );
+
+    listEl.addEventListener("touchend", (e) => {
+      cancelLongPress(e.target.closest(".chat-row"));
+    });
+
+    listEl.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      const row = e.target.closest(".chat-row");
+      if (!row || e.target.closest("[data-open-lp]")) return;
+      startLongPress(row, e.clientX, e.clientY);
+    });
+    listEl.addEventListener("mouseup", (e) => cancelLongPress(e.target.closest(".chat-row")));
+    listEl.addEventListener("mouseleave", () => clearTimeout(lpTimer));
+
+    // Clic derecho también abre menú de etapa/eliminar en PC
+    listEl.addEventListener("contextmenu", (e) => {
+      const row = e.target.closest(".chat-row");
+      if (!row) return;
+      e.preventDefault();
+      openLongPressSheet(row.dataset.clientId);
+    });
+
+    listEl.addEventListener("click", (e) => {
+      const moreBtn = e.target.closest("[data-open-lp]");
+      if (moreBtn) {
+        e.stopPropagation();
+        openLongPressSheet(moreBtn.dataset.openLp);
+        return;
+      }
+      if (lpTriggered) {
+        lpTriggered = false;
+        return;
+      }
+      const row = e.target.closest(".chat-row");
+      if (row) openClientChat(row.dataset.clientId);
+    });
+  }
+
+  /* ==================== RESPUESTAS RÁPIDAS EN NOTIFICACIONES ==================== */
+
+  function handleNotificationReplyText(clientId, text) {
+    const client = getClientById(clientId);
+    if (!client || !text.trim()) return;
+    const norm = text
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "");
+
+    const nowIso = new Date().toISOString();
+    client.messages.push({
+      id: `msg_${Date.now()}_fb`,
+      role: "feedback",
+      text: `Respuesta de seguimiento: ${text.trim()}`,
+      createdAt: nowIso
+    });
+
+    // Inferencia automática de etapa según lo que contestó Jean Carlos
+    if (/(cerro|firmo|separo|pago|compro)/.test(norm)) {
+      client.stage = "cerrado";
+    } else if (/(pronto|cierre|trae|inicial|casi)/.test(norm)) {
+      client.stage = "pronto_cierre";
+      if (!client.visitedAt) client.visitedAt = nowIso;
+    } else if (/(vino|fue a terreno|visito|estuvo|recorrio|oficina)/.test(norm)) {
+      client.stage = "visita_terreno";
+      client.visitedAt = nowIso;
+    } else if (/(no pudo|cancelo|no contesto|pausa)/.test(norm)) {
+      client.stage = "pausa";
+    }
+
+    client.alertSnoozedUntil = new Date(Date.now() + 12 * 3600000).toISOString();
+    client.updatedAt = nowIso;
+    persist();
+    renderAllMainViews();
+    showToast(`Actualizado en memoria de ${STORAGE.formatPhoneDisplay(client.phone)}.`);
+  }
+
+  /* ==================== CLOUDFLARE KV & JSON BACKUP ==================== */
+
+  async function syncCloud(dir) {
     const room = $("inputSyncRoomKey").value.trim();
     if (room.length < 6) {
-      showToast("Usa una clave de sincronización de al menos 6 caracteres.");
+      showToast("Usa una clave de mínimo 6 caracteres.");
       return;
     }
     aiConfig.syncRoomKey = room;
     STORAGE.saveAiConfig(aiConfig);
 
     try {
-      if (direction === "push") {
+      if (dir === "push") {
         const resp = await fetch(`/api/sync?room=${encodeURIComponent(room)}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
@@ -746,395 +1300,442 @@
         });
         const data = await resp.json();
         if (!resp.ok || !data.ok) throw new Error(data.error || "Error subiendo a Cloudflare KV");
-        showToast("☁️ Memoria sincronizada en Cloudflare KV.");
+        showToast("☁️ Sincronizado en Cloudflare KV.");
       } else {
         const resp = await fetch(`/api/sync?room=${encodeURIComponent(room)}`);
         const data = await resp.json();
-        if (!resp.ok || !data.ok) throw new Error(data.error || "Error descargando de Cloudflare KV");
+        if (!resp.ok || !data.ok) throw new Error(data.error || "Error descargando de KV");
         if (!data.data) {
-          showToast("No hay respaldo previo en esa clave.");
+          showToast("Sin datos guardados para esa clave.");
           return;
         }
         appState.clients = data.data.clients || [];
         if (data.data.matrix) appState.matrix = { ...DATA.DEFAULT_MATRIX, ...data.data.matrix };
-        appState.activeClientId = appState.clients[0]?.id || null;
         persist();
-        renderAll();
-        showToast("⬇️ Memoria restaurada desde Cloudflare KV.");
+        renderAllMainViews();
+        showToast("⬇️ Datos descargados desde Cloudflare KV.");
       }
     } catch (err) {
       showToast(err.message);
     }
   }
 
-  function exportJsonBackup() {
-    const blob = new Blob([JSON.stringify(appState, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `asistente-maruz-respaldo-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast("Respaldo JSON descargado.");
-  }
-
-  function importJsonBackup(file) {
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const parsed = JSON.parse(reader.result);
-        if (!parsed || !Array.isArray(parsed.clients)) {
-          throw new Error("Archivo de respaldo inválido.");
-        }
-        appState = {
-          ...parsed,
-          matrix: { ...DATA.DEFAULT_MATRIX, ...(parsed.matrix || {}) }
-        };
-        appState.activeClientId = appState.clients[0]?.id || null;
-        persist();
-        renderAll();
-        showToast(`Importados ${appState.clients.length} clientes.`);
-      } catch (err) {
-        showToast(err.message || "Error importando archivo.");
-      }
-    };
-    reader.readAsText(file);
-  }
-
-  /* ==================== EVENTOS ==================== */
+  /* ==================== EVENTOS GENERALES ==================== */
 
   function bindEvents() {
-    // Móvil: abrir/cerrar rail clientes e inspector
-    $("btnOpenClientsMobile").addEventListener("click", () => $("clientsRail").classList.add("mobile-open"));
-    $("btnCloseClientsMobile").addEventListener("click", () => $("clientsRail").classList.remove("mobile-open"));
-
-    $("btnToggleInspector").addEventListener("click", () => {
-      if (window.innerWidth <= 1180) {
-        $("inspectorRail").classList.toggle("mobile-open");
-      } else {
-        $("appShell").classList.toggle("inspector-collapsed");
-      }
-    });
-    $("btnCloseInspectorMobile").addEventListener("click", () => {
-      if (window.innerWidth <= 1180) {
-        $("inspectorRail").classList.remove("mobile-open");
-      } else {
-        $("appShell").classList.add("inspector-collapsed");
-      }
+    // Barra inferior (3 pestañas)
+    document.querySelectorAll(".nav-tab").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.nav));
     });
 
-    // Cerrar modales
-    document.querySelectorAll("[data-close-modal]").forEach((btn) => {
-      btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+    // Botón flotante (+)
+    $("btnFabAdd").addEventListener("click", openAddOrFindSheet);
+
+    // Topbar acciones
+    $("btnOpenAiQuick").addEventListener("click", openAiSheet);
+    $("btnOpenToolsMenu").addEventListener("click", () => openSheet("sheetToolsMenu"));
+
+    // Menú herramientas
+    $("menuGoAi").addEventListener("click", () => {
+      closeSheet("sheetToolsMenu");
+      openAiSheet();
     });
-    document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
-      backdrop.addEventListener("click", (e) => {
-        if (e.target === backdrop) backdrop.classList.remove("open");
+    $("menuGoPortfolio").addEventListener("click", () => {
+      closeSheet("sheetToolsMenu");
+      $("inputPortfolioSearch").value = "";
+      renderPortfolioList("");
+      openSheet("sheetPortfolio");
+    });
+    $("menuGoCalibration").addEventListener("click", () => {
+      closeSheet("sheetToolsMenu");
+      openCalibrationSheet();
+    });
+    $("menuGoMatrix").addEventListener("click", () => {
+      closeSheet("sheetToolsMenu");
+      openMatrixSheet();
+    });
+
+    // Cerrar sheets
+    document.querySelectorAll("[data-close-sheet]").forEach((btn) => {
+      btn.addEventListener("click", () => closeSheet(btn.dataset.closeSheet));
+    });
+    document.querySelectorAll(".sheet-backdrop").forEach((bd) => {
+      bd.addEventListener("click", (e) => {
+        if (e.target === bd) bd.classList.remove("open");
       });
     });
 
-    // Botones del rail
-    $("btnOpenNewClient").addEventListener("click", openNewClientModal);
-    $("btnOpenAiConfig").addEventListener("click", openAiConfigModal);
-    $("btnOpenPortfolio").addEventListener("click", openPortfolioModal);
-    $("btnOpenCalibration").addEventListener("click", openCalibrationModal);
-    $("btnOpenMatrix").addEventListener("click", openMatrixModal);
-
-    // Búsqueda y filtros de clientes
-    $("inputSearchClients").addEventListener("input", (e) => {
-      searchQuery = e.target.value;
-      renderClientList();
+    // Búsqueda y filtros de Chats
+    $("inputSearchChats").addEventListener("input", (e) => {
+      chatSearch = e.target.value;
+      renderAllMainViews();
     });
 
-    $("stageFilterBar").addEventListener("click", (e) => {
-      const btn = e.target.closest(".filter-chip");
-      if (!btn) return;
-      activeFilter = btn.dataset.filter;
-      document.querySelectorAll(".filter-chip").forEach((b) => b.classList.toggle("active", b === btn));
-      renderClientList();
+    $("chatsFilterChips").addEventListener("click", (e) => {
+      const chip = e.target.closest(".wa-chip");
+      if (!chip) return;
+      chatFilter = chip.dataset.filter;
+      $("chatsFilterChips").querySelectorAll(".wa-chip").forEach((c) => c.classList.toggle("active", c === chip));
+      renderAllMainViews();
     });
 
-    // Seleccionar cliente
-    $("clientList").addEventListener("click", (e) => {
-      const item = e.target.closest(".client-item");
-      if (!item) return;
-      appState.activeClientId = item.dataset.clientId;
-      persist();
-      renderAll();
-      $("clientsRail").classList.remove("mobile-open");
+    // Filtros del Gantt y clic en filas del Gantt
+    $("ganttFilterChips").addEventListener("click", (e) => {
+      const chip = e.target.closest(".wa-chip");
+      if (!chip) return;
+      ganttFilter = chip.dataset.gfilter;
+      $("ganttFilterChips").querySelectorAll(".wa-chip").forEach((c) => c.classList.toggle("active", c === chip));
+      renderGanttView();
     });
 
-    // Crear nuevo cliente
-    $("formNewClient").addEventListener("submit", async (e) => {
+    $("ganttTable").addEventListener("click", (e) => {
+      const row = e.target.closest("[data-gantt-client]");
+      if (row) openLongPressSheet(row.dataset.ganttClient);
+    });
+
+    $("hotClosersList").addEventListener("click", (e) => {
+      const item = e.target.closest("[data-open-hot]");
+      if (item) openClientChat(item.dataset.openHot);
+    });
+
+    // Sheet (+) buscar/crear número de celular
+    $("inputPhoneFindOrCreate").addEventListener("input", (e) => updatePhoneMatches(e.target.value));
+    $("phoneLiveMatches").addEventListener("click", (e) => {
+      const item = e.target.closest("[data-jump-client]");
+      if (item) openClientChat(item.dataset.jumpClient);
+    });
+
+    $("formAddOrFind").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const phoneId = STORAGE.normalizePhoneId($("ncPhone").value);
+      const phoneId = STORAGE.normalizePhoneId($("inputPhoneFindOrCreate").value);
       if (phoneId.length < 7) {
-        showToast("Ingresa un número de celular válido (mínimo 7 dígitos).");
+        showToast("Escribe un número celular válido (mínimo 7 dígitos).");
         return;
       }
 
-      const existing = appState.clients.find((c) => c.id === phoneId);
-      const firstMsg = $("ncFirstMessage").value.trim();
-
+      const existing = getClientById(phoneId);
       if (existing) {
-        appState.activeClientId = existing.id;
-        closeModal("modalNewClient");
-        renderAll();
-        showToast(`El cliente ${STORAGE.formatPhoneDisplay(phoneId)} ya existía; chat abierto.`);
-        if (firstMsg) handleGenerate(firstMsg, "client");
+        openClientChat(existing.id);
+        showToast(`Chat abierto: ${STORAGE.formatPhoneDisplay(phoneId)}`);
         return;
       }
 
-      const now = new Date().toISOString();
+      const nowIso = new Date().toISOString();
+      const firstMsg = $("inputNewClientMsg").value.trim();
       const newClient = {
         id: phoneId,
         phone: phoneId,
-        name: $("ncName").value.trim(),
-        projectId: $("ncProject").value || "shalom",
-        stage: "nuevo",
-        transport: $("ncTransport").value || "por_definir",
+        name: $("inputNewClientName").value.trim(),
+        projectId: $("selectNewClientProject").value || "shalom",
+        stage: "contacto",
+        transport: "por_definir",
         appointmentDate: "",
         appointmentSlot: "",
         budgetNote: "",
         notes: "",
-        createdAt: now,
-        updatedAt: now,
+        createdAt: nowIso,
+        scheduledAt: null,
+        visitedAt: null,
+        updatedAt: nowIso,
+        alertSnoozedUntil: null,
         messages: []
       };
 
       appState.clients.unshift(newClient);
-      appState.activeClientId = newClient.id;
       persist();
-      closeModal("modalNewClient");
-      renderAll();
-      $("clientsRail").classList.remove("mobile-open");
+      renderAllMainViews();
+      openClientChat(newClient.id);
       showToast(`Cliente ${STORAGE.formatPhoneDisplay(phoneId)} creado.`);
 
       if (firstMsg) {
-        await handleGenerate(firstMsg, "client");
+        await sendInActiveChat(firstMsg, "client");
       }
     });
 
-    // Edición en vivo del cliente activo
-    $("inputActiveClientName").addEventListener("change", (e) => {
-      const c = getActiveClient();
-      if (!c) return;
-      c.name = e.target.value.trim();
-      c.updatedAt = new Date().toISOString();
+    // Sheet Long-Press (cambiar etapa, guardar cita, abrir chat, eliminar)
+    $("lpStageGrid").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-lp-stage]");
+      if (!btn) return;
+      const client = getClientById(longPressClientId);
+      if (!client) return;
+      const nextStage = btn.dataset.lpStage;
+      const nowIso = new Date().toISOString();
+      client.stage = nextStage;
+      if (nextStage === "cita_programada" && !client.scheduledAt) client.scheduledAt = nowIso;
+      if ((nextStage === "visita_terreno" || nextStage === "pronto_cierre") && !client.visitedAt) client.visitedAt = nowIso;
+      if (nextStage === "cerrado") client.alertSnoozedUntil = null;
+      client.updatedAt = nowIso;
       persist();
-      renderClientList();
+      closeSheet("sheetLongPress");
+      renderAllMainViews();
+      if (openChatClientId === client.id) renderChatView();
+      showToast(`Etapa actualizada: ${getStageObj(nextStage).label}`);
     });
 
-    $("selectClientProject").addEventListener("change", (e) => {
-      const c = getActiveClient();
-      if (!c) return;
-      c.projectId = e.target.value;
-      c.updatedAt = new Date().toISOString();
+    $("btnLpSaveSchedule").addEventListener("click", () => {
+      const client = getClientById(longPressClientId);
+      if (!client) return;
+      const dateVal = $("lpApptDate").value;
+      const slotVal = $("lpApptSlot").value;
+      const nowIso = new Date().toISOString();
+      client.appointmentDate = dateVal;
+      client.appointmentSlot = slotVal;
+      if (dateVal && client.stage === "contacto") client.stage = "cita_programada";
+      if (!client.scheduledAt && dateVal) client.scheduledAt = nowIso;
+      client.alertSnoozedUntil = null;
+      client.updatedAt = nowIso;
       persist();
-      renderAll();
+      closeSheet("sheetLongPress");
+      renderAllMainViews();
+      if (openChatClientId === client.id) renderChatView();
+      showToast("📅 Fecha de cita guardada en Gantt y alertas.");
     });
 
-    $("selectClientStage").addEventListener("change", (e) => {
-      const c = getActiveClient();
-      if (!c) return;
-      c.stage = e.target.value;
-      c.updatedAt = new Date().toISOString();
+    $("btnLpOpenChat").addEventListener("click", () => {
+      const id = longPressClientId;
+      closeSheet("sheetLongPress");
+      openClientChat(id);
+    });
+
+    $("btnLpDelete").addEventListener("click", () => {
+      const client = getClientById(longPressClientId);
+      if (!client) return;
+      if (!confirm(`¿Eliminar el chat ${STORAGE.formatPhoneDisplay(client.phone)} y toda su memoria?`)) return;
+      appState.clients = appState.clients.filter((c) => c.id !== client.id);
+      if (openChatClientId === client.id) closeClientChat();
       persist();
-      renderClientList();
+      closeSheet("sheetLongPress");
+      renderAllMainViews();
+      showToast("Chat eliminado.");
     });
 
-    $("selectClientTransport").addEventListener("change", (e) => {
-      const c = getActiveClient();
-      if (!c) return;
-      c.transport = e.target.value;
-      c.updatedAt = new Date().toISOString();
+    // Notificaciones: sonido + prueba + respuestas rápidas
+    $("btnToggleSound").addEventListener("click", () => {
+      appState.soundEnabled = !appState.soundEnabled;
       persist();
+      $("btnToggleSound").textContent = appState.soundEnabled ? "🔊 Sonido ON" : "🔇 Silencio";
+      if (appState.soundEnabled) ALERTS.playChime();
     });
 
-    $("inputAppointmentDate").addEventListener("change", (e) => {
-      const c = getActiveClient();
-      if (!c) return;
-      c.appointmentDate = e.target.value;
-      if (c.appointmentDate && c.stage !== "cerrado") c.stage = "cita_agendada";
-      c.updatedAt = new Date().toISOString();
-      persist();
-      renderAll();
+    $("btnTestChime").addEventListener("click", () => {
+      ALERTS.playChime();
+      showToast("🔔 Campanita de notificación probada.");
     });
 
-    $("selectAppointmentSlot").addEventListener("change", (e) => {
-      const c = getActiveClient();
-      if (!c) return;
-      c.appointmentSlot = e.target.value;
-      if (c.appointmentSlot && c.stage !== "cerrado") c.stage = "cita_agendada";
-      c.updatedAt = new Date().toISOString();
-      persist();
-      renderAll();
-    });
+    $("notifList").addEventListener("click", (e) => {
+      const openBtn = e.target.closest("[data-open-notif-chat]");
+      if (openBtn) {
+        openClientChat(openBtn.dataset.openNotifChat);
+        return;
+      }
 
-    $("inputClientBudget").addEventListener("change", (e) => {
-      const c = getActiveClient();
-      if (!c) return;
-      c.budgetNote = e.target.value.trim();
-      persist();
-    });
+      const act = e.target.closest("[data-notif-action]");
+      if (!act) return;
+      const client = getClientById(act.dataset.clientId);
+      if (!client) return;
 
-    $("inputClientNotes").addEventListener("change", (e) => {
-      const c = getActiveClient();
-      if (!c) return;
-      c.notes = e.target.value.trim();
-      persist();
-    });
+      if (act.dataset.openChat === "1") {
+        openClientChat(client.id);
+        return;
+      }
+      if (act.dataset.openRem === "1") {
+        openClientChat(client.id);
+        sendInActiveChat("Generar mensaje de recordación de cita ahora.", "reminder");
+        return;
+      }
+      if (act.dataset.openSched === "1") {
+        openLongPressSheet(client.id);
+        return;
+      }
 
-    $("btnDeleteClient").addEventListener("click", () => {
-      const c = getActiveClient();
-      if (!c) return;
-      if (!confirm(`¿Eliminar al cliente ${STORAGE.formatPhoneDisplay(c.phone)} y toda su memoria de conversación?`)) return;
-      appState.clients = appState.clients.filter((item) => item.id !== c.id);
-      appState.activeClientId = appState.clients[0]?.id || null;
-      persist();
-      renderAll();
-      showToast("Cliente eliminado.");
-    });
-
-    $("btnQuickReminder").addEventListener("click", () => {
-      handleGenerate("Generar mensaje de recordación de cita/salida personalizado para este cliente.", "reminder");
-    });
-
-    // Modos y atajos del composer
-    document.querySelectorAll(".mode-tab").forEach((tab) => {
-      tab.addEventListener("click", () => {
-        composerMode = tab.dataset.mode;
-        document.querySelectorAll(".mode-tab").forEach((t) => t.classList.toggle("active", t === tab));
-        const input = $("inputComposer");
-        if (composerMode === "feedback") {
-          input.placeholder = "Escribe cómo reaccionó el cliente (ej: le gustó la inicial de $2M, consulta hoy con su esposa)...";
-        } else if (composerMode === "reminder") {
-          input.placeholder = "Detalles opcionales de la cita (ej: sale desde oficina mañana 8:00 a.m. con vehículo empresa)...";
-        } else {
-          input.placeholder = "Pega aquí lo que dijo el cliente, describe su encaje o pega una captura con Ctrl+V...";
+      const nowIso = new Date().toISOString();
+      if (act.dataset.nextStage) {
+        client.stage = act.dataset.nextStage;
+        if (["visita_terreno", "pronto_cierre"].includes(client.stage) && !client.visitedAt) {
+          client.visitedAt = nowIso;
         }
-      });
+      }
+      if (act.dataset.note) {
+        client.messages.push({
+          id: `msg_${Date.now()}_nf`,
+          role: "feedback",
+          text: act.dataset.note,
+          createdAt: nowIso
+        });
+      }
+      const snoozeH = Number(act.dataset.snooze || "0");
+      if (snoozeH > 0) {
+        client.alertSnoozedUntil = new Date(Date.now() + snoozeH * 3600000).toISOString();
+      }
+      client.updatedAt = nowIso;
+      persist();
+      renderAllMainViews();
+      showToast("Estado actualizado en memoria y Gantt.");
     });
 
-    document.querySelectorAll(".quick-chip").forEach((chip) => {
+    $("notifList").addEventListener("submit", (e) => {
+      const form = e.target.closest("[data-notif-reply-form]");
+      if (!form) return;
+      e.preventDefault();
+      const input = form.querySelector("input");
+      handleNotificationReplyText(form.dataset.notifReplyForm, input.value);
+      input.value = "";
+    });
+
+    // Chat pantalla completa: volver, ficha, recordación, enviar, adjuntar
+    $("btnChatBack").addEventListener("click", closeClientChat);
+    $("btnChatHeaderInfo").addEventListener("click", openClientInfoSheet);
+    $("btnChatInfoMore").addEventListener("click", openClientInfoSheet);
+    $("chatContextStrip").addEventListener("click", (e) => {
+      if (e.target.closest("[data-open-cinfo]")) openClientInfoSheet();
+    });
+    $("btnChatQuickReminder").addEventListener("click", () => {
+      sendInActiveChat("Generar mensaje de recordación de cita para este cliente.", "reminder");
+    });
+
+    $("btnSaveClientInfo").addEventListener("click", () => {
+      const client = getClientById(openChatClientId);
+      if (!client) return;
+      const nowIso = new Date().toISOString();
+      client.name = $("ciName").value.trim();
+      client.projectId = $("ciProject").value;
+      client.stage = $("ciStage").value;
+      client.transport = $("ciTransport").value;
+      client.appointmentDate = $("ciApptDate").value;
+      client.appointmentSlot = $("ciApptSlot").value;
+      client.notes = $("ciNotes").value.trim();
+      if (client.appointmentDate && client.stage === "contacto") client.stage = "cita_programada";
+      if (client.appointmentDate && !client.scheduledAt) client.scheduledAt = nowIso;
+      if (["visita_terreno", "pronto_cierre"].includes(client.stage) && !client.visitedAt) client.visitedAt = nowIso;
+      client.alertSnoozedUntil = null;
+      client.updatedAt = nowIso;
+      persist();
+      closeSheet("sheetClientInfo");
+      renderChatView();
+      renderAllMainViews();
+      showToast("Ficha del cliente actualizada.");
+    });
+
+    // Atajos rápidos del chat
+    document.querySelectorAll(".q-chip").forEach((chip) => {
       chip.addEventListener("click", () => {
-        $("inputComposer").value = chip.dataset.quick;
-        $("inputComposer").focus();
+        if (chip.dataset.qmode === "reminder") {
+          sendInActiveChat("Generar recordación de cita personalizada.", "reminder");
+          return;
+        }
+        $("inputChatComposer").value = chip.dataset.qtext || "";
+        $("inputChatComposer").focus();
       });
     });
 
-    // Pegar captura con Ctrl+V o subir archivo
-    $("inputComposer").addEventListener("paste", (e) => {
+    // Auto-altura del textarea + Ctrl+V captura + Enter
+    $("inputChatComposer").addEventListener("input", (e) => {
+      e.target.style.height = "auto";
+      e.target.style.height = `${Math.min(112, e.target.scrollHeight)}px`;
+    });
+
+    $("inputChatComposer").addEventListener("paste", (e) => {
       const items = e.clipboardData?.items || [];
       for (const item of items) {
         if (item.type.startsWith("image/")) {
           e.preventDefault();
-          stageImageFile(item.getAsFile());
+          stageImage(item.getAsFile());
           break;
         }
       }
     });
 
-    $("inputComposer").addEventListener("keydown", (e) => {
+    $("inputChatComposer").addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        handleGenerate();
+        sendInActiveChat();
       }
     });
 
-    $("inputScreenshotFile").addEventListener("change", (e) => {
-      if (e.target.files?.[0]) stageImageFile(e.target.files[0]);
+    $("inputChatScreenshot").addEventListener("change", (e) => {
+      if (e.target.files?.[0]) stageImage(e.target.files[0]);
     });
+    $("btnRemoveImg").addEventListener("click", clearStagedImage);
+    $("btnChatSend").addEventListener("click", () => sendInActiveChat());
 
-    $("btnRemoveStagedImage").addEventListener("click", clearStagedImage);
-    $("btnGenerateResponse").addEventListener("click", () => handleGenerate());
-
-    // Acciones delegadas dentro del stream (copiar, marcar usada, editar, calibración, lightbox)
-    $("chatStream").addEventListener("click", async (e) => {
+    // Acciones dentro de burbujas (cambiar pestaña Opción 1/2/Recordación/Gráficos, copiar, resultado, lightbox)
+    $("chatMessages").addEventListener("click", async (e) => {
       const img = e.target.closest("[data-lightbox]");
       if (img) {
         $("lightboxImg").src = img.dataset.lightbox;
-        openModal("modalLightbox");
+        $("lightboxWrap").classList.add("open");
         return;
       }
 
-      const btn = e.target.closest("[data-action]");
-      if (!btn) return;
-      const client = getActiveClient();
+      const client = getClientById(openChatClientId);
       if (!client) return;
-      const msg = (client.messages || []).find((m) => m.id === btn.dataset.msgId);
-      if (!msg) return;
 
-      const action = btn.dataset.action;
-      const optNum = parseInt(btn.dataset.opt || "1", 10);
+      const tabBtn = e.target.closest("[data-btab]");
+      if (tabBtn) {
+        bubbleTabState[tabBtn.dataset.msgId] = tabBtn.dataset.btab;
+        renderChatView();
+        return;
+      }
 
-      if (action === "copy") {
-        const text = optNum === 1 ? msg.option1 : msg.option2;
+      const copyBtn = e.target.closest("[data-copy-msg]");
+      if (copyBtn) {
+        const msg = (client.messages || []).find((m) => m.id === copyBtn.dataset.copyMsg);
+        if (!msg) return;
+        const opt = Number(copyBtn.dataset.copyOpt || "1");
+        const text = opt === 0 ? msg.reminder : opt === 2 ? msg.option2 : msg.option1;
         try {
-          await navigator.clipboard.writeText(text);
+          await navigator.clipboard.writeText(text || "");
         } catch {
           const ta = document.createElement("textarea");
-          ta.value = text;
+          ta.value = text || "";
           document.body.appendChild(ta);
           ta.select();
           document.execCommand("copy");
           ta.remove();
         }
-        msg.usedOption = optNum;
-        persist();
-        renderChatStream();
-        showToast(`Opción ${optNum} copiada lista para WhatsApp.`);
-      } else if (action === "copy-reminder") {
-        try {
-          await navigator.clipboard.writeText(msg.reminder || "");
-        } catch {
-          // ignore
-        }
-        showToast("Mensaje de recordación copiado.");
-      } else if (action === "mark-used") {
-        msg.usedOption = optNum;
-        persist();
-        renderChatStream();
-      } else if (action === "edit-opt") {
-        const preview = document.querySelector(`[data-preview="${msg.id}-${optNum}"]`);
-        if (!preview) return;
-        const currentText = optNum === 1 ? msg.option1 : msg.option2;
-        if (preview.dataset.editing === "1") {
-          const ta = preview.querySelector("textarea");
-          const updated = ENGINE.applyQuoteRule(ta.value, aiConfig.enforceQuoteRule !== false);
-          if (optNum === 1) msg.option1 = updated;
-          else msg.option2 = updated;
+        if (opt === 1 || opt === 2) {
+          msg.usedOption = opt;
           persist();
-          renderChatStream();
-          showToast(`Opción ${optNum} actualizada en memoria.`);
-        } else {
-          preview.dataset.editing = "1";
-          preview.innerHTML = `<textarea class="option-edit-area">${escapeHtml(currentText)}</textarea>`;
-          btn.textContent = "💾 Guardar";
+          renderChatView();
         }
-      } else if (action === "set-outcome") {
-        const outcome = btn.dataset.outcome;
-        msg.outcome = msg.outcome === outcome ? null : outcome;
-        if (outcome === "agendo" && client.stage !== "cerrado") client.stage = "cita_agendada";
-        if (outcome === "asistio" && client.stage !== "cerrado") client.stage = "visito";
-        if (outcome === "cerro") client.stage = "cerrado";
+        showToast("📋 Copiado listo para pegar en WhatsApp.");
+        return;
+      }
+
+      const outBtn = e.target.closest("[data-set-outcome]");
+      if (outBtn) {
+        const msg = (client.messages || []).find((m) => m.id === outBtn.dataset.msgId);
+        if (!msg) return;
+        const val = outBtn.dataset.setOutcome;
+        msg.outcome = msg.outcome === val ? null : val;
+        const nowIso = new Date().toISOString();
+        if (val === "agendo" && client.stage === "contacto") {
+          client.stage = "cita_programada";
+          client.scheduledAt = client.scheduledAt || nowIso;
+        }
+        if (val === "asistio") {
+          client.stage = "visita_terreno";
+          client.visitedAt = client.visitedAt || nowIso;
+        }
+        if (val === "cerro") client.stage = "cerrado";
+        client.updatedAt = nowIso;
         persist();
-        renderAll();
-        showToast("Calibración registrada en aprendizaje.");
-      } else if (action === "save-feedback-note") {
-        const input = document.querySelector(`[data-feedback-input="${msg.id}"]`);
-        msg.feedbackNote = input ? input.value.trim() : "";
-        persist();
-        showToast("Nota de aprendizaje guardada.");
+        renderChatView();
+        renderAllMainViews();
+        showToast("Resultado guardado en calibración.");
       }
     });
 
-    // Modal Configuración IA
+    $("btnCloseLightbox").addEventListener("click", () => $("lightboxWrap").classList.remove("open"));
+    $("lightboxWrap").addEventListener("click", (e) => {
+      if (e.target === $("lightboxWrap")) $("lightboxWrap").classList.remove("open");
+    });
+
+    // Configuración IA + Cloudflare KV + Backup JSON
     $("aiProviderSelect").addEventListener("change", (e) => {
       const p = e.target.value;
       if (MODEL_DEFAULTS[p]) $("aiModelInput").value = MODEL_DEFAULTS[p];
-      toggleAiConfigFields();
+      $("customEndpointWrap").style.display = p === "custom" ? "flex" : "none";
     });
 
     $("btnToggleKeyVis").addEventListener("click", () => {
@@ -1148,17 +1749,11 @@
       const provider = $("aiProviderSelect").value;
       const apiKey = $("aiApiKeyInput").value.trim();
       let keyProvider = aiConfig.keyProvider || "gemini";
-      if (["gemini", "openai", "groq", "openrouter", "custom"].includes(provider)) {
-        keyProvider = provider;
-      } else if (apiKey.startsWith("AIza")) {
-        keyProvider = "gemini";
-      } else if (apiKey.startsWith("gsk_")) {
-        keyProvider = "groq";
-      } else if (apiKey.startsWith("sk-or-")) {
-        keyProvider = "openrouter";
-      } else if (apiKey.startsWith("sk-")) {
-        keyProvider = "openai";
-      }
+      if (["gemini", "openai", "groq", "openrouter", "custom"].includes(provider)) keyProvider = provider;
+      else if (apiKey.startsWith("AIza")) keyProvider = "gemini";
+      else if (apiKey.startsWith("gsk_")) keyProvider = "groq";
+      else if (apiKey.startsWith("sk-or-")) keyProvider = "openrouter";
+      else if (apiKey.startsWith("sk-")) keyProvider = "openai";
 
       aiConfig = {
         provider,
@@ -1170,20 +1765,62 @@
         syncRoomKey: $("inputSyncRoomKey").value.trim()
       };
       STORAGE.saveAiConfig(aiConfig);
-      updateAiStatusBadge();
-      closeModal("modalAiConfig");
-      showToast(`Configuración guardada (${getEffectiveEngineLabel()}).`);
+      updateAiPill();
+      closeSheet("sheetAiConfig");
+      showToast(`IA configurada (${getEffectiveEngineLabel()}).`);
     });
 
     $("btnSyncPush").addEventListener("click", () => syncCloud("push"));
     $("btnSyncPull").addEventListener("click", () => syncCloud("pull"));
-    $("btnExportBackup").addEventListener("click", exportJsonBackup);
+
+    $("btnExportBackup").addEventListener("click", () => {
+      const blob = new Blob([JSON.stringify(appState, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `asistente-maruz-respaldo-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast("Respaldo JSON descargado.");
+    });
+
     $("inputImportBackup").addEventListener("change", (e) => {
-      if (e.target.files?.[0]) importJsonBackup(e.target.files[0]);
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const parsed = JSON.parse(reader.result);
+          if (!parsed || !Array.isArray(parsed.clients)) throw new Error("Archivo inválido.");
+          appState = parsed;
+          persist();
+          renderAllMainViews();
+          showToast(`Importados ${appState.clients.length} clientes.`);
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+      reader.readAsText(file);
       e.target.value = "";
     });
 
-    // Modal Matriz Maestra
+    // Portafolio
+    $("inputPortfolioSearch").addEventListener("input", (e) => renderPortfolioList(e.target.value));
+    $("portfolioList").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-assign-proj]");
+      if (!btn || !openChatClientId) return;
+      const client = getClientById(openChatClientId);
+      if (!client) return;
+      client.projectId = btn.dataset.assignProj;
+      client.updatedAt = new Date().toISOString();
+      persist();
+      closeSheet("sheetPortfolio");
+      renderChatView();
+      renderAllMainViews();
+      showToast(`Proyecto asignado: ${DATA.getProjectById(client.projectId).name}`);
+    });
+
+    // Matriz Maestra
     $("btnSaveMatrix").addEventListener("click", () => {
       appState.matrix = {
         ...appState.matrix,
@@ -1193,34 +1830,15 @@
         masterRules: $("mxMasterRules").value.trim() || DATA.DEFAULT_MATRIX.masterRules
       };
       persist();
-      renderActiveHeaderAndInspector();
-      closeModal("modalMatrix");
-      showToast("Matriz Maestra actualizada.");
+      closeSheet("sheetMatrix");
+      showToast("Matriz Maestra guardada.");
     });
 
     $("btnResetMatrix").addEventListener("click", () => {
       appState.matrix = { ...DATA.DEFAULT_MATRIX };
       persist();
-      openMatrixModal();
+      openMatrixSheet();
       showToast("Matriz oficial restaurada.");
-    });
-
-    // Modal Portafolio
-    $("inputPortfolioSearch").addEventListener("input", (e) => renderPortfolioGrid(e.target.value));
-    $("portfolioGrid").addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-assign-project]");
-      if (!btn) return;
-      const client = getActiveClient();
-      if (!client) {
-        showToast("Crea o selecciona un cliente primero.");
-        return;
-      }
-      client.projectId = btn.dataset.assignProject;
-      client.updatedAt = new Date().toISOString();
-      persist();
-      renderAll();
-      closeModal("modalPortfolio");
-      showToast(`Proyecto ${DATA.getProjectById(client.projectId).name} asignado al cliente.`);
     });
   }
 
@@ -1229,10 +1847,16 @@
   async function init() {
     appState = await STORAGE.loadState();
     bindEvents();
-    updateClockStrip();
-    setInterval(updateClockStrip, 30000);
-    renderAll();
+    bindAndroidGestures();
+    updateTopbarClock();
+    renderAllMainViews();
     probeCloudflareHealth();
+
+    // Actualiza reloj, Gantt y notificaciones automáticamente cada 45 segundos
+    setInterval(() => {
+      updateTopbarClock();
+      renderAllMainViews();
+    }, 45000);
   }
 
   document.addEventListener("DOMContentLoaded", init);

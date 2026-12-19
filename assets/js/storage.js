@@ -1,12 +1,12 @@
 /* Almacenamiento persistente de clientes (ID = número celular), memoria de conversaciones,
- * Matriz Maestra y configuración IA. Usa IndexedDB con respaldo automático en localStorage
- * para soportar cientos de clientes y capturas de pantalla sin límites de cuota bajos.
+ * fechas del embudo Gantt, notificaciones y configuración IA.
  */
 
 window.MARUZ_STORAGE = (() => {
-  const DB_NAME = "maruz_asistente_db_v1";
+  const DB_NAME = "maruz_asistente_db_v2";
   const STORE_NAME = "state_store";
-  const LS_KEY = "maruz_asistente_state_v1";
+  const LS_KEY = "maruz_asistente_state_v2";
+  const LEGACY_LS_KEY = "maruz_asistente_state_v1";
   const AI_LS_KEY = "maruz_asistente_ai_cfg_v1";
 
   let dbPromise = null;
@@ -35,7 +35,6 @@ window.MARUZ_STORAGE = (() => {
   function normalizePhoneId(raw) {
     const digits = String(raw || "").replace(/\D/g, "");
     if (!digits) return "";
-    // Normaliza teléfonos colombianos (10 dígitos locales o 57 + 10 dígitos)
     if (digits.length === 12 && digits.startsWith("57")) {
       return digits.slice(2);
     }
@@ -58,29 +57,68 @@ window.MARUZ_STORAGE = (() => {
     return text ? `${base}?text=${encodeURIComponent(text)}` : base;
   }
 
+  function migrateStage(stage) {
+    const map = {
+      nuevo: "contacto",
+      calificando: "contacto",
+      cotizado: "contacto",
+      cita_agendada: "cita_programada",
+      visito: "visita_terreno",
+      negociacion: "pronto_cierre"
+    };
+    const valid = new Set(["contacto", "cita_programada", "visita_terreno", "pronto_cierre", "cerrado", "pausa"]);
+    if (valid.has(stage)) return stage;
+    return map[stage] || "contacto";
+  }
+
+  function migrateState(state) {
+    state.matrix = { ...window.MARUZ_DATA.DEFAULT_MATRIX, ...(state.matrix || {}) };
+    state.soundEnabled = state.soundEnabled !== false;
+    state.clients = (state.clients || []).map((c) => ({
+      ...c,
+      stage: migrateStage(c.stage),
+      scheduledAt: c.scheduledAt || (c.appointmentDate ? c.createdAt : null),
+      visitedAt: c.visitedAt || (["visita_terreno", "pronto_cierre", "cerrado"].includes(migrateStage(c.stage)) ? c.updatedAt : null),
+      alertSnoozedUntil: c.alertSnoozedUntil || null
+    }));
+    return state;
+  }
+
   function createSeedState() {
-    const now = new Date().toISOString();
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const bogota = window.MARUZ_ALERTS.getBogotaNowParts(now);
+    const todayStr = bogota.dateStr;
+    const tomorrowStr = window.MARUZ_ALERTS.addDaysDateStr(todayStr, 1);
+    const twoDaysAgoIso = new Date(now.getTime() - 48 * 3600000).toISOString();
+    const yesterdayIso = new Date(now.getTime() - 22 * 3600000).toISOString();
+    const threeHoursAgoIso = new Date(now.getTime() - 3 * 3600000).toISOString();
+
     const matrix = { ...window.MARUZ_DATA.DEFAULT_MATRIX };
-    const sampleClient = {
+
+    const clientUrgentToday = {
       id: "3104567890",
       phone: "3104567890",
       name: "Carlos Mendoza (Ejemplo)",
       projectId: "shalom",
-      stage: "cotizado",
+      stage: "cita_programada",
       transport: "empresa",
-      appointmentDate: "",
+      appointmentDate: todayStr,
       appointmentSlot: "4:00 p.m.",
-      budgetNote: "Interesado en inicial $2M o básica $300k",
-      notes: "Cliente de ejemplo listo para probar memoria y cierres. Puedes eliminarlo o crear tus clientes reales con su celular.",
+      budgetNote: "Entrega inmediata $2M + 36 cuotas de $500k",
+      notes: "Ejemplo con cita HOY para demostrar alerta roja y recordación urgente.",
       isDemo: true,
-      createdAt: now,
-      updatedAt: now,
+      createdAt: yesterdayIso,
+      scheduledAt: yesterdayIso,
+      visitedAt: null,
+      updatedAt: threeHoursAgoIso,
+      alertSnoozedUntil: null,
       messages: [
         {
           id: "msg_demo_1",
           role: "client",
-          text: "Buenas tardes, vi publicidad de los lotes Shalom en Yopal. ¿En cuánto están quedando y qué facilidades de pago tienen?",
-          createdAt: now
+          text: "Buenas tardes, vi los lotes Shalom en Yopal. ¿En cuánto quedan y cómo agendamos la salida?",
+          createdAt: yesterdayIso
         },
         {
           id: "msg_demo_2",
@@ -88,56 +126,107 @@ window.MARUZ_STORAGE = (() => {
           engineUsed: "Motor Comercial Nativo Maruz",
           closingTechnique1: "Doble Alternativa + Urgencia de Agenda",
           closingTechnique2: "Cierre de Prueba + Compromiso de Vehículo",
-          option1: `Buenas tardes, Carlos. Le saluda Jean Carlos, asesor de Inversora Maruz S.A.S. Con mucho gusto le comparto los valores vigentes de *Shalom* para que elija la modalidad que mejor se ajuste a su meta patrimonial:
+          option1: `Buenas tardes, Carlos. Le saluda Jean Carlos, asesor de Inversora Maruz S.A.S. Con mucho gusto le comparto los valores vigentes de *Shalom*:
 
 🏡 *Proyecto Shalom* (La Pedrera · 90 m² · a solo 6 km de Yopal):
 • *Contado con bono:* Precio $12.000.000 menos *bono de $2.000.000* → le queda en *$10.000.000* 🔥
 • *Entrega inmediata:* Inicial de *$2.000.000* + saldo de $18.000.000 en *36 cuotas de $500.000* 🔑
-• *Opción básica:* Terreno en $30.000.000 con *100 cuotas de $300.000* (firma contrato desde la 1.ª cuota y se le entrega el terreno al acumular $3.500.000) ✅
+• *Opción básica:* Terreno en $30.000.000 con *100 cuotas de $300.000* (firma contrato desde la 1.ª cuota y entrega al acumular $3.500.000) ✅
 
-> Le brindo asesoría totalmente personalizada y, si lo desea, ponemos a su disposición un vehículo de la empresa con conductor y equipo técnico calificado para acompañarlo en la ruta (o si prefiere ir en su vehículo propio, no hay ningún inconveniente). Todo esto lo asume 100% Inversora Maruz sin ningún costo para usted; por eso le pido confirmar con seguridad su asistencia y, si surgiera alguna eventualidad, avisarnos a tiempo para darle la oportunidad a otra familia.
+> Le brindo asesoría totalmente personalizada y ponemos a su disposición un vehículo de la empresa con conductor y equipo técnico calificado para acompañarlo en la ruta (o si prefiere ir en su vehículo propio, no hay ningún inconveniente). Todo esto lo asume 100% Inversora Maruz sin ningún costo para usted; por eso le pido confirmar su asistencia y, ante cualquier eventualidad, avisarnos a tiempo para darle la oportunidad a otra familia.
 
 📍 Oficina: Carrera 17 con Calle 19 esquina, Barrio La Esperanza, Yopal, Casanare.
 
-> Tengo cupos prioritarios disponibles hoy a las 4:00 p.m. o mañana a las 8:00 a.m. (horarios oficiales 8:00 a.m., 10:00 a.m., 2:00 p.m. y 4:00 p.m.). ¿Cuál de los dos horarios le queda mejor para revisar el plano y reservar su visita?`,
-          option2: `Buenas tardes, Carlos. Habla con Jean Carlos de Inversora Maruz S.A.S. ¡Excelente momento para invertir en tierra propia en Casanare! 🌟
+> Tengo cupos prioritarios disponibles hoy a las 4:00 p.m. o mañana a las 8:00 a.m. (horarios oficiales 8:00 a.m., 10:00 a.m., 2:00 p.m. y 4:00 p.m.). ¿Cuál horario reservamos a su nombre?`,
+          option2: `Buenas tardes, Carlos. Habla con Jean Carlos de Inversora Maruz S.A.S. ¡Excelente momento para asegurar su terreno en Casanare! 🌟
 
-> Hoy *Shalom* tiene la oportunidad más fuerte del portafolio: puede llevárselo de contado con bono en *$10.000.000*, recibir *entrega inmediata* con $2.000.000 de inicial y cuotas de $500.000, o iniciar hoy mismo con la primera cuota de *$300.000* firmando contrato.
+> Hoy *Shalom* tiene tres puertas abiertas: *$10.000.000* de contado con bono, *entrega inmediata* con $2.000.000 de inicial y cuotas de $500.000, o iniciar firmando contrato desde *$300.000* mensuales.
 
-> ✨ Cuando usted conoce el proyecto directamente en terreno con nuestro equipo técnico, verifica vías, ubicación exacta y escoge los mejores lotes antes de que se agoten.
-
-> Le brindo asesoría totalmente personalizada y, si lo desea, ponemos a su disposición un vehículo de la empresa con conductor y equipo técnico calificado para acompañarlo en la ruta (o si prefiere ir en su vehículo propio, no hay ningún inconveniente). Todo esto lo asume 100% Inversora Maruz sin ningún costo para usted; por eso le pido confirmar con seguridad su asistencia y, si surgiera alguna eventualidad, avisarnos a tiempo para darle la oportunidad a otra familia.
-
-> Cuénteme, ¿cuál de estas modalidades le llama más la atención y prefiere que nos veamos hoy a las 4:00 p.m. o mañana a las 8:00 a.m. (o si le queda mejor, mañana en la tarde o este fin de semana)? ¿Vendría en vehículo propio o le asignamos vehículo de la empresa?`,
+> Le asignamos asesoría personalizada y vehículo empresarial con equipo técnico sin ningún costo para usted. ¿Confirmamos hoy a las 4:00 p.m. o mañana a las 8:00 a.m., y viene en vehículo propio o de la empresa?`,
           reminder: `Estimado/a Carlos Mendoza, le saluda Jean Carlos de Inversora Maruz S.A.S. 🤝
 
-> Paso a recordarle con mucho gusto nuestra cita confirmada para conocer *Shalom* (La Pedrera · Casanare), programada para *hoy a las 4:00 p.m.* con vehículo de la empresa, conductor y equipo técnico calificado dispuesto especialmente para usted, saliendo desde nuestra oficina en Carrera 17 con Calle 19 esquina, Barrio La Esperanza, Yopal, Casanare.
+> Paso a recordarle nuestra cita confirmada para conocer *Shalom* (La Pedrera) *hoy a las 4:00 p.m.* con vehículo de la empresa y equipo técnico calificado saliendo desde Carrera 17 con Calle 19 esquina, Barrio La Esperanza, Yopal.
 
-✅ Su asesoría personalizada, el acompañamiento técnico en ruta y la logística son asumidos al 100% por Inversora Maruz, sin ningún costo para usted.
+✅ Todo el acompañamiento y vehículo son asumidos al 100% por Inversora Maruz sin ningún costo para usted.
 
-> Para nosotros su puntualidad y compromiso son fundamentales, ya que tenemos personal calificado y logística reservados exclusivamente para su recorrido. En caso de presentarse alguna eventualidad que le impida asistir, le agradezco enormemente confirmarme con anticipación para poder brindarle esta gran oportunidad a otra familia y aprovechar de la mejor manera el tiempo y los recursos de nuestro equipo. 🙌
+> Para nosotros su puntualidad es fundamental. En caso de presentarse alguna eventualidad, le agradezco avisarnos con anticipación para darle esta gran oportunidad a otra familia y aprovechar el tiempo de nuestro equipo. 🙌
 
-¿Me confirma por favor con un *"Sí, confirmado"* que seguimos firmes para las *4:00 p.m.*?`,
+¿Me confirma con un *"Sí, confirmado"* que seguimos firmes para las *4:00 p.m.*?`,
           graphicRecommendations: [
-            "Enviar 2 fotos aéreas de Shalom (shalom-1.jpg y shalom-2.jpg de capacitacion.grok.me) + plano PDF con vías de 12 m y 20 m.",
-            "Adjuntar 1 foto de salida a terreno con vehículo y familias o foto de atención en la oficina de Barrio La Esperanza."
+            "Enviar fotos aéreas shalom-1.jpg y shalom-2.jpg de capacitacion.grok.me + plano PDF.",
+            "Adjuntar foto de salida a terreno con vehículo empresarial."
           ],
-          grokmeTips: "Desde capacitacion.grok.me (ficha #16 Shalom) puedes descargar el Plano PDF oficial y 4 fotos aéreas de La Pedrera.",
-          tacticalNote: "Ejemplo activo: prueba copiar un mensaje, cambiar de opción, marcar un resultado de cierre o escribir la siguiente respuesta de este cliente.",
+          grokmeTips: "En capacitacion.grok.me abre la ficha #16 Shalom para el plano PDF y fotos aéreas.",
+          tacticalNote: "Tiene cita hoy 4:00 p.m.: confirmar asistencia para asegurar visita a terreno.",
           usedOption: 1,
-          outcome: "respondio",
-          feedbackNote: "Mostró interés en la entrega inmediata con $2M",
-          createdAt: now
+          outcome: "agendo",
+          feedbackNote: "Confirmó interés en inicial de $2M",
+          createdAt: threeHoursAgoIso
+        }
+      ]
+    };
+
+    const clientTomorrow = {
+      id: "3217894512",
+      phone: "3217894512",
+      name: "Sra. Laura Gómez (Ejemplo)",
+      projectId: "shalom",
+      stage: "cita_programada",
+      transport: "propio",
+      appointmentDate: tomorrowStr,
+      appointmentSlot: "10:00 a.m.",
+      budgetNote: "Opción básica $300k/mes",
+      notes: "Ejemplo con cita MAÑANA para demostrar alerta naranja de recordación.",
+      isDemo: true,
+      createdAt: yesterdayIso,
+      scheduledAt: yesterdayIso,
+      visitedAt: null,
+      updatedAt: new Date(now.getTime() - 6 * 3600000).toISOString(),
+      alertSnoozedUntil: null,
+      messages: [
+        {
+          id: "msg_demo_3",
+          role: "client",
+          text: "Sí señor Jean Carlos, nos vemos mañana a las 10:00 a.m. en oficina, vamos en nuestro carro.",
+          createdAt: new Date(now.getTime() - 6 * 3600000).toISOString()
+        }
+      ]
+    };
+
+    const clientReadyClose = {
+      id: "3152349081",
+      phone: "3152349081",
+      name: "Andrés Rojas (Ejemplo)",
+      projectId: "cristo-santo",
+      stage: "pronto_cierre",
+      transport: "empresa",
+      appointmentDate: window.MARUZ_ALERTS.addDaysDateStr(todayStr, -1),
+      appointmentSlot: "2:00 p.m.",
+      budgetNote: "Contado $10M Shalom o esquinero Cristo Santo",
+      notes: "Ya fue a terreno ayer y quedó muy interesado en separar esta semana.",
+      isDemo: true,
+      createdAt: twoDaysAgoIso,
+      scheduledAt: twoDaysAgoIso,
+      visitedAt: yesterdayIso,
+      updatedAt: new Date(now.getTime() - 19 * 3600000).toISOString(),
+      alertSnoozedUntil: null,
+      messages: [
+        {
+          id: "msg_demo_4",
+          role: "feedback",
+          text: "Visitó terreno ayer, le encantó la cercanía a Yopal. Quedó de confirmar con su esposa para separar con inicial.",
+          createdAt: new Date(now.getTime() - 19 * 3600000).toISOString()
         }
       ]
     };
 
     return {
-      version: 1,
-      updatedAt: now,
-      activeClientId: sampleClient.id,
+      version: 2,
+      updatedAt: nowIso,
+      soundEnabled: true,
+      activeClientId: null,
       matrix,
-      clients: [sampleClient]
+      clients: [clientUrgentToday, clientTomorrow, clientReadyClose]
     };
   }
 
@@ -152,25 +241,27 @@ window.MARUZ_STORAGE = (() => {
           req.onerror = () => resolve(null);
         });
         if (stored && Array.isArray(stored.clients)) {
-          stored.matrix = { ...window.MARUZ_DATA.DEFAULT_MATRIX, ...(stored.matrix || {}) };
-          return stored;
+          return migrateState(stored);
         }
       }
     } catch {
       // Fallback a localStorage
     }
 
-    try {
-      const raw = localStorage.getItem(LS_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && Array.isArray(parsed.clients)) {
-          parsed.matrix = { ...window.MARUZ_DATA.DEFAULT_MATRIX, ...(parsed.matrix || {}) };
-          return parsed;
+    for (const key of [LS_KEY, LEGACY_LS_KEY]) {
+      try {
+        const raw = localStorage.getItem(key);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && Array.isArray(parsed.clients) && parsed.clients.length) {
+            const migrated = migrateState(parsed);
+            await saveState(migrated);
+            return migrated;
+          }
         }
+      } catch {
+        // continuar
       }
-    } catch {
-      // Seed por defecto
     }
 
     const seed = createSeedState();
@@ -191,10 +282,9 @@ window.MARUZ_STORAGE = (() => {
         });
       }
     } catch {
-      // Sigue a localStorage
+      // fallback
     }
 
-    // Guarda versión ligera en localStorage (sin imágenes base64 pesadas) como respaldo secundario
     try {
       const lightState = {
         ...state,
@@ -209,7 +299,7 @@ window.MARUZ_STORAGE = (() => {
       };
       localStorage.setItem(LS_KEY, JSON.stringify(lightState));
     } catch {
-      // Ignora si localStorage está lleno; IndexedDB guarda todo completo
+      // IndexedDB mantiene imágenes
     }
   }
 
@@ -271,6 +361,7 @@ window.MARUZ_STORAGE = (() => {
     normalizePhoneId,
     formatPhoneDisplay,
     buildWhatsAppUrl,
+    migrateStage,
     loadState,
     saveState,
     loadAiConfig,

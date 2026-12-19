@@ -2,122 +2,259 @@
 <html lang="es-CO">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Asistente Maruz · CRM Comercial IA | Inversora Maruz S.A.S.</title>
-  <meta name="description" content="Asistente comercial con IA y memoria por cliente (ID celular) para Inversora Maruz S.A.S. en Yopal, Casanare. Respuestas listas para WhatsApp, cierres efectivos, precios actualizados de Shalom y recursos de capacitacion.grok.me." />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0e3b2c" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>Asistente Maruz · WhatsApp CRM IA</title>
+  <meta name="description" content="Asistente comercial móvil estilo WhatsApp con memoria por celular, embudo Gantt en tiempo real y notificaciones inteligentes para Inversora Maruz S.A.S." />
+  <link rel="manifest" href="manifest.json" />
   <link rel="icon" type="image/png" href="assets/favicon.png" />
   <link rel="stylesheet" href="assets/fonts.css" />
   <link rel="stylesheet" href="assets/styles.css" />
 </head>
 <body>
-  <div id="appShell" class="app-shell">
-    <!-- ==================== RAIL IZQUIERDO: CLIENTES (ID CELULAR) ==================== -->
-    <aside id="clientsRail" class="clients-rail" aria-label="Lista de clientes">
-      <div class="rail-brand">
-        <div class="brand-lockup">
+  <div id="waApp" class="wa-app">
+    <!-- ==================== BARRA SUPERIOR ESTILO WHATSAPP ==================== -->
+    <header class="wa-topbar">
+      <div class="topbar-brand">
+        <div class="topbar-logo-badge">
           <img src="assets/logo-maruz-white.png" alt="Logo Inversora Maruz S.A.S." />
-          <div class="brand-copy">
-            <h1>Asistente Maruz</h1>
-            <span id="advisorSubtitle">Jean Carlos · Yopal</span>
-          </div>
         </div>
-        <button id="btnCloseClientsMobile" class="rail-close-mobile" type="button" aria-label="Cerrar lista de clientes">✕</button>
-      </div>
-
-      <div class="yopal-clock-strip" title="Hora actual en Yopal, Casanare (UTC-5)">
-        <span id="yopalClockTime" class="clock-time">--:--</span>
-        <span id="yopalNextSlot" class="next-slot">Cupo urgente: --</span>
-      </div>
-
-      <div class="rail-actions">
-        <button id="btnOpenNewClient" class="btn-new-client" type="button">
-          <span>＋</span>
-          <span>Nuevo cliente (Celular ID)</span>
-        </button>
-
-        <div class="search-box">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <circle cx="11" cy="11" r="7"></circle>
-            <path d="M21 21l-4.35-4.35"></path>
-          </svg>
-          <input id="inputSearchClients" type="search" placeholder="Buscar celular, nombre o proyecto..." autocomplete="off" />
-        </div>
-
-        <div id="stageFilterBar" class="stage-filters" role="tablist" aria-label="Filtrar clientes por estado">
-          <button class="filter-chip active" data-filter="all" type="button">Todos</button>
-          <button class="filter-chip" data-filter="activos" type="button">Activos</button>
-          <button class="filter-chip" data-filter="cita_agendada" type="button">Con cita</button>
-          <button class="filter-chip" data-filter="cerrado" type="button">Cerrados</button>
+        <div class="topbar-title-group">
+          <h1 id="topbarTitle">Asistente Maruz</h1>
+          <span id="topbarClockSub" class="topbar-sub">Yopal · Cargando horario...</span>
         </div>
       </div>
 
-      <div id="clientList" class="client-list" role="list"></div>
-
-      <div class="rail-footer">
-        <button id="btnOpenAiConfig" class="rail-tool-btn" type="button" title="Configurar API Key, IA Nativa y Cloudflare">
-          <span id="aiStatusDot">●</span>
-          <span id="aiStatusShort">IA / API Key</span>
+      <div class="topbar-actions">
+        <button id="btnOpenAiQuick" class="ai-pill-mini" type="button" title="Configurar IA / API Key / Cloudflare">
+          <span class="ai-dot"></span>
+          <span id="aiPillText">Motor Maruz</span>
         </button>
-        <button id="btnOpenPortfolio" class="rail-tool-btn" type="button" title="Ver los 24 proyectos y enlaces de capacitacion.grok.me">
-          <span>🗺️</span>
-          <span>24 Proyectos</span>
-        </button>
-        <button id="btnOpenCalibration" class="rail-tool-btn" type="button" title="Índice de respuesta y los 14 cierres efectivos">
-          <span>📈</span>
-          <span>14 Cierres</span>
-        </button>
-        <button id="btnOpenMatrix" class="rail-tool-btn" type="button" title="Editar Matriz Maestra de comportamiento">
-          <span>🧭</span>
-          <span>Matriz</span>
-        </button>
+        <button id="btnOpenToolsMenu" class="icon-btn" type="button" aria-label="Menú de herramientas">⋮</button>
       </div>
-    </aside>
+    </header>
 
-    <!-- ==================== CENTRO: CONVERSACIÓN CON MEMORIA Y ESTUDIO DE RESPUESTAS ==================== -->
-    <main id="chatStage" class="chat-stage">
-      <header id="clientHeader" class="client-header">
-        <div class="client-header-row">
-          <div class="header-left">
-            <button id="btnOpenClientsMobile" class="btn-menu-mobile" type="button" aria-label="Abrir lista de clientes">☰</button>
-            <span id="activePhoneBadge" class="active-phone-badge">Sin cliente</span>
-            <input id="inputActiveClientName" class="inline-name-input" type="text" placeholder="Nombre del cliente (opcional)..." aria-label="Nombre del cliente" />
+    <!-- ==================== VIEWPORT DE 3 PESTAÑAS (SWIPE ANDROID) ==================== -->
+    <main id="tabsViewport" class="wa-tabs-viewport">
+      <!-- TAB 1: CHATS -->
+      <section id="paneChats" class="wa-tab-pane active" data-tab="chats" aria-label="Lista de chats">
+        <div class="wa-search-strip">
+          <div class="wa-search-pill">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+              <circle cx="11" cy="11" r="7"></circle>
+              <path d="M21 21l-4.35-4.35"></path>
+            </svg>
+            <input id="inputSearchChats" type="search" placeholder="Buscar celular, nombre o proyecto..." autocomplete="off" />
           </div>
 
-          <div class="header-actions">
-            <a id="btnOpenWhatsApp" class="btn btn-wa" href="https://wa.me/" target="_blank" rel="noopener">WhatsApp</a>
-            <button id="btnQuickReminder" class="btn" type="button" title="Generar mensaje de recordación de cita con compromiso de puntualidad">🔔 Recordación</button>
-            <button id="btnToggleInspector" class="btn" type="button" title="Mostrar u ocultar ficha del proyecto y recursos">📋 Ficha</button>
-            <button id="btnDeleteClient" class="btn btn-danger-ghost" type="button" title="Eliminar este cliente">🗑️</button>
+          <div id="chatsFilterChips" class="wa-filter-chips" role="tablist">
+            <button class="wa-chip active" data-filter="all" type="button">Todos</button>
+            <button class="wa-chip urgent-chip" data-filter="urgentes" type="button">🔥 Urgentes</button>
+            <button class="wa-chip" data-filter="cita_programada" type="button">📅 Citas</button>
+            <button class="wa-chip" data-filter="visita_terreno" type="button">🚗 Terreno</button>
+            <button class="wa-chip" data-filter="pronto_cierre" type="button">🏆 Pronto cierre</button>
           </div>
         </div>
 
-        <div class="client-controls-bar">
-          <div class="ctrl-pill">
-            <label for="selectClientProject">Proyecto</label>
-            <select id="selectClientProject"></select>
-          </div>
+        <div id="chatsListContainer" class="chats-list" role="list"></div>
+      </section>
 
-          <div class="ctrl-pill">
-            <label for="selectClientStage">Etapa</label>
-            <select id="selectClientStage"></select>
+      <!-- TAB 2: CRM GANTT EN TIEMPO REAL -->
+      <section id="paneGantt" class="wa-tab-pane" data-tab="gantt" aria-label="Embudo CRM y Gantt en tiempo real">
+        <div class="gantt-header-card">
+          <div id="ganttKpis" class="gantt-kpis"></div>
+          <div id="ganttFilterChips" class="wa-filter-chips">
+            <button class="wa-chip active" data-gfilter="all" type="button">Todos</button>
+            <button class="wa-chip" data-gfilter="cita_programada" type="button">📅 Citas</button>
+            <button class="wa-chip" data-gfilter="visita_terreno" type="button">🚗 Visita terreno</button>
+            <button class="wa-chip" data-gfilter="pronto_cierre" type="button">🔥 Prontos cierre</button>
+            <button class="wa-chip" data-gfilter="contacto" type="button">💬 Contacto</button>
+            <button class="wa-chip" data-gfilter="cerrado" type="button">🏆 Cerrados</button>
           </div>
+        </div>
 
-          <div class="ctrl-pill">
-            <label for="selectClientTransport">Transporte</label>
-            <select id="selectClientTransport">
-              <option value="por_definir">Por definir</option>
-              <option value="empresa">Vehículo empresa (gratis)</option>
-              <option value="propio">Vehículo propio</option>
-              <option value="oficina">Cita en oficina</option>
-              <option value="llamada">Llamada / Videollamada</option>
-            </select>
+        <div class="gantt-scroll-wrap">
+          <div id="ganttTable" class="gantt-table"></div>
+        </div>
+
+        <div class="gantt-legend">
+          <span class="legend-item"><span class="legend-swatch" style="background:#d97706"></span>Cita programada</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#0284c7"></span>Visita a terreno</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#15803d"></span>Pronto cierre</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#dc2626"></span>Alerta cita hoy/vencida</span>
+          <span class="legend-item">◆ Fecha de cita</span>
+        </div>
+
+        <div style="padding: 12px 14px 4px;">
+          <div class="chats-section-label" style="padding:0 0 8px;color:var(--wa-green-dark);">🔥 Prontos de cierre (Ya fueron a terreno)</div>
+          <div id="hotClosersList" style="display:flex;flex-direction:column;gap:8px;"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: NOTIFICACIONES INTERACTIVAS -->
+      <section id="paneNotifs" class="wa-tab-pane" data-tab="notifs" aria-label="Notificaciones y seguimiento rápido">
+        <div class="notif-top-bar">
+          <div>
+            <strong style="font-size:0.94rem;">Seguimiento Activo</strong>
+            <div class="hint">Te pregunto por tus citas y clientes; respóndeme rápido para actualizar memoria.</div>
           </div>
+          <div style="display:flex;gap:6px;">
+            <button id="btnToggleSound" class="btn" type="button" style="padding:6px 10px;font-size:0.76rem;">🔊 Sonido ON</button>
+            <button id="btnTestChime" class="btn" type="button" style="padding:6px 10px;font-size:0.76rem;">🔔 Probar</button>
+          </div>
+        </div>
 
-          <div class="ctrl-pill">
-            <label for="inputAppointmentDate">Cita</label>
-            <input id="inputAppointmentDate" type="date" aria-label="Fecha de cita" />
-            <select id="selectAppointmentSlot" aria-label="Hora de cita">
-              <option value="">Hora</option>
+        <div id="notifList" class="notif-list"></div>
+      </section>
+    </main>
+
+    <!-- ==================== FAB VERDE (+) BUSCAR / CREAR CELULAR ==================== -->
+    <button id="btnFabAdd" class="wa-fab" type="button" aria-label="Agregar o buscar cliente por número de celular">＋</button>
+
+    <!-- ==================== BARRA INFERIOR ANDROID (CHATS · CRM GANTT · CAMPANITA) ==================== -->
+    <nav class="wa-bottom-nav" aria-label="Navegación principal">
+      <button class="nav-tab active" data-nav="chats" type="button">
+        <span class="nav-icon-pill">
+          <span>💬</span>
+          <span id="badgeChatsCount" class="nav-badge-count" style="display:none;">0</span>
+        </span>
+        <span class="nav-label">Chats</span>
+      </button>
+
+      <button class="nav-tab" data-nav="gantt" type="button">
+        <span class="nav-icon-pill">
+          <span>📊</span>
+          <span id="badgeGanttCount" class="nav-badge-count" style="display:none;background:#d97706;">0</span>
+        </span>
+        <span class="nav-label">CRM Gantt</span>
+      </button>
+
+      <button class="nav-tab" data-nav="notifs" type="button">
+        <span class="nav-icon-pill">
+          <span>🔔</span>
+          <span id="badgeNotifCount" class="nav-badge-count nav-badge-red" style="display:none;">0</span>
+        </span>
+        <span class="nav-label">Notificaciones</span>
+      </button>
+    </nav>
+
+    <!-- ==================== VISTA CHAT PANTALLA COMPLETA ==================== -->
+    <section id="chatView" class="chat-view" aria-label="Conversación del cliente" aria-hidden="true">
+      <header class="chat-topbar">
+        <button id="btnChatBack" class="chat-back-btn" type="button" aria-label="Volver a chats">←</button>
+        <button id="btnChatHeaderInfo" class="chat-header-profile" type="button">
+          <span id="chatHeaderAvatar" class="chat-header-avatar">31</span>
+          <span class="chat-header-text">
+            <span id="chatHeaderPhone" class="chat-header-phone">310 456 7890</span>
+            <span id="chatHeaderSub" class="chat-header-sub">Shalom · Cita programada</span>
+          </span>
+        </button>
+        <a id="btnChatOpenWa" class="chat-top-icon" href="https://wa.me/" target="_blank" rel="noopener" title="Abrir en WhatsApp real">📲</a>
+        <button id="btnChatQuickReminder" class="chat-top-icon" type="button" title="Generar mensaje de recordación">🔔</button>
+        <button id="btnChatInfoMore" class="chat-top-icon" type="button" title="Ficha cliente, etapa y recursos">⋮</button>
+      </header>
+
+      <div id="chatContextStrip" class="chat-context-strip"></div>
+
+      <div id="chatMessages" class="chat-messages"></div>
+
+      <footer class="chat-composer">
+        <div class="chat-quick-strip">
+          <button class="q-chip" data-qtext="Pregunta precios y facilidades de Shalom" type="button">💰 Precio Shalom</button>
+          <button class="q-chip" data-qtext="Pide ubicación exacta y distancia desde Yopal" type="button">📍 Ubicación</button>
+          <button class="q-chip" data-qtext="Dice que le interesa pero lo va a pensar con su familia" type="button">🤔 Lo va a pensar</button>
+          <button class="q-chip" data-qtext="Quiere agendar visita a terreno o cita en oficina" type="button">📅 Agendar cita</button>
+          <button class="q-chip" data-qtext="Dice que no tiene inicial alta, pregunta cuota baja" type="button">💵 Presupuesto</button>
+          <button class="q-chip" data-qmode="reminder" type="button">🔔 Recordación</button>
+        </div>
+
+        <div id="stagedImgStrip" class="staged-img-strip" style="display:none;">
+          <img id="stagedImgPreview" alt="Captura adjunta" />
+          <div style="flex:1;min-width:0;">
+            <strong style="font-size:0.78rem;">Captura lista para analizar</strong>
+            <div class="hint">Puedes escribir una nota o enviar directo.</div>
+          </div>
+          <button id="btnRemoveImg" class="btn" type="button" style="padding:5px 9px;font-size:0.74rem;">✕</button>
+        </div>
+
+        <div class="composer-row">
+          <div class="composer-pill">
+            <label class="attach-btn" for="inputChatScreenshot" title="Subir captura de pantalla de WhatsApp">
+              📎
+              <input id="inputChatScreenshot" type="file" accept="image/*" style="display:none;" />
+            </label>
+            <textarea id="inputChatComposer" rows="1" placeholder="Escribe o pega captura..."></textarea>
+          </div>
+          <button id="btnChatSend" class="send-fab" type="button" aria-label="Analizar y generar respuesta">➤</button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <!-- ==================== SHEET: (+) BUSCAR O CREAR CLIENTE POR CELULAR ==================== -->
+  <div id="sheetAddOrFind" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="titleAddOrFind">
+    <div class="bottom-sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <h2 id="titleAddOrFind">Nuevo chat o buscar celular</h2>
+        <button class="icon-btn" data-close-sheet="sheetAddOrFind" type="button" aria-label="Cerrar">✕</button>
+      </div>
+      <form id="formAddOrFind" class="sheet-body">
+        <div class="field">
+          <label for="inputPhoneFindOrCreate">Número de celular (ID del chat)</label>
+          <input id="inputPhoneFindOrCreate" type="tel" inputmode="numeric" required placeholder="Ej: 3104567890" autocomplete="off" />
+          <span class="hint">Si el número ya existe, abre su chat automáticamente. Si es nuevo, lo crea al instante.</span>
+        </div>
+
+        <div id="phoneLiveMatches" class="phone-matches"></div>
+
+        <div id="newClientExtraFields" style="display:flex;flex-direction:column;gap:10px;">
+          <div class="field-row-2">
+            <div class="field">
+              <label for="selectNewClientProject">Proyecto</label>
+              <select id="selectNewClientProject"></select>
+            </div>
+            <div class="field">
+              <label for="inputNewClientName">Alias / Nombre (opc.)</label>
+              <input id="inputNewClientName" type="text" placeholder="Ej: Sra. Laura" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="inputNewClientMsg">Primer mensaje o encaje (opcional)</label>
+            <textarea id="inputNewClientMsg" rows="2" placeholder="Pega lo primero que dijo el cliente para responderle de inmediato..."></textarea>
+          </div>
+        </div>
+
+        <button id="btnSubmitPhone" class="btn btn-primary" type="submit">＋ Crear y abrir chat</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== SHEET: ACCIONES AL MANTENER OPRIMIDO UN CHAT ==================== -->
+  <div id="sheetLongPress" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="titleLongPress">
+    <div class="bottom-sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <h2 id="titleLongPress">Gestionar cliente</h2>
+        <button class="icon-btn" data-close-sheet="sheetLongPress" type="button" aria-label="Cerrar">✕</button>
+      </div>
+      <div class="sheet-body">
+        <div class="field">
+          <label>Cambiar etapa del embudo</label>
+          <div id="lpStageGrid" class="stage-picker-grid"></div>
+        </div>
+
+        <div class="field-row-2">
+          <div class="field">
+            <label for="lpApptDate">Fecha de cita</label>
+            <input id="lpApptDate" type="date" />
+          </div>
+          <div class="field">
+            <label for="lpApptSlot">Hora oficial</label>
+            <select id="lpApptSlot">
+              <option value="">Sin hora</option>
               <option value="8:00 a.m.">8:00 a.m.</option>
               <option value="10:00 a.m.">10:00 a.m.</option>
               <option value="2:00 p.m.">2:00 p.m.</option>
@@ -125,315 +262,264 @@
             </select>
           </div>
         </div>
-      </header>
 
-      <section id="chatStream" class="chat-stream" aria-label="Historial de conversación con el cliente"></section>
+        <button id="btnLpSaveSchedule" class="btn btn-primary" type="button">📅 Guardar fecha / cita</button>
 
-      <footer class="composer-dock">
-        <div class="composer-top-row">
-          <div class="mode-tabs" role="tablist" aria-label="Tipo de entrada">
-            <button class="mode-tab active" data-mode="client" type="button">💬 Encaje / Mensaje cliente</button>
-            <button class="mode-tab" data-mode="feedback" type="button">🧠 Retroalimentación avance</button>
-            <button class="mode-tab" data-mode="reminder" type="button">🔔 Recordación de cita</button>
-          </div>
-
-          <div class="quick-prompts" aria-label="Atajos frecuentes">
-            <button class="quick-chip" data-quick="Pregunta precios y facilidades de Shalom" type="button">Precio Shalom</button>
-            <button class="quick-chip" data-quick="Pide ubicación exacta y distancia desde Yopal" type="button">Ubicación</button>
-            <button class="quick-chip" data-quick="Dice que le interesa pero lo va a pensar y consultar con su familia" type="button">Lo va a pensar</button>
-            <button class="quick-chip" data-quick="Dice que no tiene inicial alta, pregunta si hay cuota más baja" type="button">Presupuesto</button>
-            <button class="quick-chip" data-quick="Quiere agendar visita para conocer el terreno" type="button">Agendar visita</button>
-            <button class="quick-chip" data-quick="Me dejó en visto hace 2 días, necesito reactivarlo" type="button">Dejó en visto</button>
-          </div>
+        <div style="display:flex;gap:8px;">
+          <button id="btnLpOpenChat" class="btn btn-dark" type="button" style="flex:1;">💬 Abrir chat</button>
+          <a id="btnLpWhatsApp" class="btn" href="https://wa.me/" target="_blank" rel="noopener" style="flex:1;">📲 WhatsApp</a>
         </div>
 
-        <div id="stagedImageBar" class="staged-image-bar" style="display: none;">
-          <img id="stagedImagePreview" alt="Captura adjunta" />
-          <div style="flex: 1;">
-            <strong>Captura de pantalla adjunta</strong>
-            <div class="field-hint">Con Gemini u OpenAI se analizará visualmente; con motor nativo añade contexto si lo deseas.</div>
-          </div>
-          <button id="btnRemoveStagedImage" class="btn" type="button">Quitar</button>
-        </div>
-
-        <div class="composer-input-wrap">
-          <label class="upload-trigger" for="inputScreenshotFile" title="Adjuntar captura de pantalla de WhatsApp (también puedes pegar con Ctrl+V)">
-            📎
-            <input id="inputScreenshotFile" type="file" accept="image/*" style="display: none;" />
-          </label>
-
-          <textarea
-            id="inputComposer"
-            rows="2"
-            placeholder="Pega aquí lo que dijo el cliente, describe su encaje o pega una captura con Ctrl+V..."
-          ></textarea>
-
-          <button id="btnGenerateResponse" class="btn-generate" type="button">
-            <span id="btnGenerateLabel">Generar 2 opciones</span>
-          </button>
-        </div>
-      </footer>
-    </main>
-
-    <!-- ==================== RAIL DERECHO: FICHA PROYECTO, RECURSOS Y MEMORIA ==================== -->
-    <aside id="inspectorRail" class="inspector-rail" aria-label="Ficha comercial y recursos del proyecto">
-      <div class="inspector-head">
-        <div style="display: flex; justify-content: space-between; align-items: center;">
-          <span id="inspKicker" class="inspector-kicker">PROYECTO ACTIVO</span>
-          <button id="btnCloseInspectorMobile" class="btn" style="padding: 3px 8px; font-size: 0.72rem;" type="button">Ocultar</button>
-        </div>
-        <h2 id="inspTitle" class="inspector-title">Shalom</h2>
-        <div id="inspSub" class="inspector-sub">Vereda La Pedrera · 90 m² (6×15 m)</div>
+        <button id="btnLpDelete" class="btn btn-danger" type="button">🗑️ Eliminar este cliente</button>
       </div>
-
-      <div class="inspector-section">
-        <h3>Condiciones Comerciales</h3>
-        <div id="inspOffers"></div>
-      </div>
-
-      <div class="inspector-section">
-        <h3>Lectura del Predio</h3>
-        <p id="inspLectura" style="margin: 0 0 8px; font-size: 0.78rem; color: var(--ink-soft);"></p>
-        <div id="inspSpecs" class="kv-rows"></div>
-      </div>
-
-      <div class="inspector-section">
-        <h3>Recursos capacitacion.grok.me</h3>
-        <div id="inspMediaLinks" class="media-links-stack"></div>
-      </div>
-
-      <div class="inspector-section">
-        <h3>Memoria y Notas del Cliente</h3>
-        <div class="form-field" style="margin-bottom: 8px;">
-          <label for="inputClientBudget">Plan / Interés detectado</label>
-          <input id="inputClientBudget" type="text" placeholder="Ej: Inicial $2M entrega inmediata..." style="padding: 6px 8px; font-size: 0.78rem;" />
-        </div>
-        <textarea id="inputClientNotes" class="notes-textarea" placeholder="Notas privadas de seguimiento (familia, trabajo, objeciones, compromisos)..."></textarea>
-      </div>
-    </aside>
-  </div>
-
-  <!-- ==================== MODAL: NUEVO CLIENTE (ID CELULAR) ==================== -->
-  <div id="modalNewClient" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="titleNewClient">
-    <div class="modal-card">
-      <div class="modal-header">
-        <h2 id="titleNewClient">Crear nuevo cliente (ID = Número de celular)</h2>
-        <button class="modal-close" data-close-modal="modalNewClient" type="button" aria-label="Cerrar">✕</button>
-      </div>
-      <form id="formNewClient">
-        <div class="modal-body">
-          <div class="form-grid">
-            <div class="form-field">
-              <label for="ncPhone">Número de celular (ID único) *</label>
-              <input id="ncPhone" type="tel" required placeholder="Ej: 3104567890" autocomplete="off" />
-              <span class="field-hint">Será el identificador único de este chat y enlace directo a WhatsApp.</span>
-            </div>
-            <div class="form-field">
-              <label for="ncName">Nombre del cliente (opcional)</label>
-              <input id="ncName" type="text" placeholder="Ej: Sra. María Fernanda" />
-            </div>
-            <div class="form-field">
-              <label for="ncProject">Proyecto de interés inicial</label>
-              <select id="ncProject"></select>
-            </div>
-            <div class="form-field">
-              <label for="ncTransport">Modalidad / Transporte</label>
-              <select id="ncTransport">
-                <option value="por_definir">Por definir</option>
-                <option value="empresa">Vehículo de la empresa (sin costo)</option>
-                <option value="propio">Vehículo propio</option>
-                <option value="oficina">Cita en oficina (La Esperanza)</option>
-                <option value="llamada">Llamada / Videollamada</option>
-              </select>
-            </div>
-            <div class="form-field full">
-              <label for="ncFirstMessage">Primer mensaje o encaje del cliente (opcional)</label>
-              <textarea id="ncFirstMessage" rows="3" placeholder="Pega lo primero que escribió el cliente para generar sus 2 opciones de inmediato..."></textarea>
-            </div>
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button class="btn" data-close-modal="modalNewClient" type="button">Cancelar</button>
-          <button class="btn btn-primary" type="submit">Crear cliente y abrir chat</button>
-        </div>
-      </form>
     </div>
   </div>
 
-  <!-- ==================== MODAL: CONFIGURACIÓN DE IA, API KEY Y CLOUDFLARE ==================== -->
-  <div id="modalAiConfig" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="titleAiConfig">
-    <div class="modal-card">
-      <div class="modal-header">
-        <h2 id="titleAiConfig">Motor IA, API Key y Sincronización Cloudflare</h2>
-        <button class="modal-close" data-close-modal="modalAiConfig" type="button" aria-label="Cerrar">✕</button>
+  <!-- ==================== SHEET: FICHA Y RECURSOS DEL CLIENTE ACTIVO ==================== -->
+  <div id="sheetClientInfo" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="titleClientInfo">
+    <div class="bottom-sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <h2 id="titleClientInfo">Ficha del cliente</h2>
+        <button class="icon-btn" data-close-sheet="sheetClientInfo" type="button" aria-label="Cerrar">✕</button>
       </div>
-      <div class="modal-body">
-        <div id="cfHealthBox" class="status-box">
-          Verificando estado de Cloudflare Workers AI y KV...
+      <div class="sheet-body">
+        <div class="field-row-2">
+          <div class="field">
+            <label for="ciName">Nombre / Alias</label>
+            <input id="ciName" type="text" placeholder="Opcional" />
+          </div>
+          <div class="field">
+            <label for="ciProject">Proyecto</label>
+            <select id="ciProject"></select>
+          </div>
         </div>
 
-        <div class="form-grid">
-          <div class="form-field full">
-            <label for="aiProviderSelect">Modo de inteligencia</label>
-            <select id="aiProviderSelect">
-              <option value="auto">Automático (API Key → Cloudflare Workers AI → Motor Nativo Maruz)</option>
-              <option value="gemini">Google Gemini API (Recomendado · Lee capturas de pantalla)</option>
-              <option value="openai">OpenAI GPT-4o / GPT-4o-mini (Lee capturas de pantalla)</option>
-              <option value="groq">Groq API (Llama 3.3 / Scout Vision · Ultrarrápido)</option>
-              <option value="openrouter">OpenRouter (Múltiples modelos)</option>
-              <option value="custom">Endpoint personalizado (compatible OpenAI)</option>
-              <option value="cloudflare">Cloudflare Workers AI (Nativa sin API Key en Cloudflare)</option>
-              <option value="native">Motor Comercial Nativo Maruz (Offline / Sin API Key)</option>
+        <div class="field-row-2">
+          <div class="field">
+            <label for="ciStage">Etapa embudo</label>
+            <select id="ciStage"></select>
+          </div>
+          <div class="field">
+            <label for="ciTransport">Transporte</label>
+            <select id="ciTransport">
+              <option value="por_definir">Por definir</option>
+              <option value="empresa">Vehículo empresa (gratis)</option>
+              <option value="propio">Vehículo propio</option>
+              <option value="oficina">Cita en oficina</option>
+              <option value="llamada">Llamada / Videollamada</option>
             </select>
           </div>
+        </div>
 
-          <div class="form-field full" id="apiKeyGroup">
-            <label for="aiApiKeyInput">Tu API Key (se guarda solo en este navegador)</label>
-            <div style="display: flex; gap: 6px;">
-              <input id="aiApiKeyInput" type="password" placeholder="Pega aquí tu API Key (AIza..., sk-..., gsk_...)" style="flex: 1;" autocomplete="off" />
-              <button id="btnToggleKeyVis" class="btn" type="button">Ver</button>
-            </div>
-            <span class="field-hint">
-              Obtén una clave gratis o de bajo costo en
-              <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio (Gemini)</a>,
-              <a href="https://console.groq.com/keys" target="_blank" rel="noopener">Groq</a> o
-              <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener">OpenAI</a>.
-              Si la dejas vacía, la app usa Cloudflare Workers AI o el Motor Nativo Maruz.
-            </span>
+        <div class="field-row-2">
+          <div class="field">
+            <label for="ciApptDate">Fecha de cita</label>
+            <input id="ciApptDate" type="date" />
           </div>
+          <div class="field">
+            <label for="ciApptSlot">Hora de cita</label>
+            <select id="ciApptSlot">
+              <option value="">Sin hora</option>
+              <option value="8:00 a.m.">8:00 a.m.</option>
+              <option value="10:00 a.m.">10:00 a.m.</option>
+              <option value="2:00 p.m.">2:00 p.m.</option>
+              <option value="4:00 p.m.">4:00 p.m.</option>
+            </select>
+          </div>
+        </div>
 
-          <div class="form-field">
+        <div class="field">
+          <label for="ciNotes">Notas de memoria</label>
+          <textarea id="ciNotes" rows="2" placeholder="Objeciones, acompañantes, plan preferido..."></textarea>
+        </div>
+
+        <button id="btnSaveClientInfo" class="btn btn-primary" type="button">Guardar cambios</button>
+
+        <div id="ciProjectCard" class="status-box"></div>
+        <div id="ciMediaLinks" class="resource-chips"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== SHEET: MENÚ HERRAMIENTAS (⋮) ==================== -->
+  <div id="sheetToolsMenu" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="titleToolsMenu">
+    <div class="bottom-sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <h2 id="titleToolsMenu">Herramientas Asistente Maruz</h2>
+        <button class="icon-btn" data-close-sheet="sheetToolsMenu" type="button" aria-label="Cerrar">✕</button>
+      </div>
+      <div class="sheet-body">
+        <div class="menu-list">
+          <button id="menuGoAi" class="menu-list-btn" type="button"><span>🤖 IA, API Key y Cloudflare Sync</span><span>›</span></button>
+          <button id="menuGoPortfolio" class="menu-list-btn" type="button"><span>🗺️ Portafolio 24 Proyectos + capacitacion.grok.me</span><span>›</span></button>
+          <button id="menuGoCalibration" class="menu-list-btn" type="button"><span>📈 Calibración y 14 Cierres Efectivos</span><span>›</span></button>
+          <button id="menuGoMatrix" class="menu-list-btn" type="button"><span>🧭 Editar Matriz Maestra y Precios Shalom</span><span>›</span></button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== SHEET: CONFIGURACIÓN IA, API KEY Y CLOUDFLARE ==================== -->
+  <div id="sheetAiConfig" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="titleAiConfig">
+    <div class="bottom-sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <h2 id="titleAiConfig">IA, API Key y Cloudflare</h2>
+        <button class="icon-btn" data-close-sheet="sheetAiConfig" type="button" aria-label="Cerrar">✕</button>
+      </div>
+      <div class="sheet-body">
+        <div id="cfHealthBox" class="status-box">Verificando Cloudflare Workers AI...</div>
+
+        <div class="field">
+          <label for="aiProviderSelect">Motor de IA</label>
+          <select id="aiProviderSelect">
+            <option value="auto">Automático (API Key → Cloudflare AI → Motor Nativo)</option>
+            <option value="gemini">Google Gemini API (Lee capturas de pantalla)</option>
+            <option value="openai">OpenAI GPT-4o / 4o-mini (Lee capturas)</option>
+            <option value="groq">Groq API (Llama 3.3 / Scout Vision)</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="custom">Endpoint compatible OpenAI</option>
+            <option value="cloudflare">Cloudflare Workers AI (Nativa sin API Key)</option>
+            <option value="native">Motor Comercial Nativo Maruz (Sin clave)</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="aiApiKeyInput">API Key (se guarda solo en tu celular/navegador)</label>
+          <div style="display:flex;gap:6px;">
+            <input id="aiApiKeyInput" type="password" placeholder="AIza..., sk-..., gsk_..." style="flex:1;" autocomplete="off" />
+            <button id="btnToggleKeyVis" class="btn" type="button">Ver</button>
+          </div>
+          <span class="hint">
+            Claves en <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>,
+            <a href="https://console.groq.com/keys" target="_blank" rel="noopener">Groq</a> u
+            <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener">OpenAI</a>.
+          </span>
+        </div>
+
+        <div class="field-row-2">
+          <div class="field">
             <label for="aiModelInput">Modelo</label>
             <input id="aiModelInput" type="text" placeholder="gemini-2.5-flash" />
           </div>
-
-          <div class="form-field" id="customEndpointGroup">
-            <label for="aiCustomEndpoint">Endpoint personalizado (solo si eliges Custom)</label>
-            <input id="aiCustomEndpoint" type="url" placeholder="https://api.ejemplo.com/v1/chat/completions" />
-          </div>
-
-          <div class="form-field full">
-            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
-              <input id="chkEnforceQuoteRule" type="checkbox" checked />
-              <span>Aplicar automáticamente formato <code>&gt; </code> de WhatsApp a párrafos de más de 20 palabras</span>
-            </label>
+          <div class="field" id="customEndpointWrap">
+            <label for="aiCustomEndpoint">Endpoint Custom</label>
+            <input id="aiCustomEndpoint" type="url" placeholder="https://..." />
           </div>
         </div>
 
-        <hr style="border: 0; border-top: 1px solid var(--line); margin: 4px 0;" />
+        <label style="display:flex;align-items:center;gap:8px;font-size:0.8rem;font-weight:600;cursor:pointer;">
+          <input id="chkEnforceQuoteRule" type="checkbox" checked />
+          <span>Aplicar formato <code>&gt; </code> automático a párrafos de más de 20 palabras</span>
+        </label>
 
-        <div class="form-grid">
-          <div class="form-field full">
-            <label for="inputSyncRoomKey">Sincronización Nube Cloudflare KV (opcional entre celular y PC)</label>
-            <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-              <input id="inputSyncRoomKey" type="text" placeholder="Clave privada de equipo (ej: maruz-jeancarlos-2026)" style="flex: 1; min-width: 180px;" />
-              <button id="btnSyncPush" class="btn" type="button">☁️ Subir</button>
-              <button id="btnSyncPull" class="btn" type="button">⬇️ Bajar</button>
-            </div>
-            <span class="field-hint">Requiere desplegar en Cloudflare con el namespace <code>MARUZ_KV</code> activo en <code>wrangler.jsonc</code>.</span>
-          </div>
+        <button id="btnSaveAiConfig" class="btn btn-primary" type="button">Guardar configuración IA</button>
 
-          <div class="form-field full">
-            <label>Respaldo local JSON (funciona en GitHub Pages y Cloudflare)</label>
-            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-              <button id="btnExportBackup" class="btn" type="button">📤 Exportar respaldo JSON</button>
-              <label class="btn" style="cursor: pointer;">
-                📥 Importar respaldo JSON
-                <input id="inputImportBackup" type="file" accept="application/json" style="display: none;" />
-              </label>
-            </div>
+        <hr style="border:0;border-top:1px solid var(--line);margin:2px 0;" />
+
+        <div class="field">
+          <label for="inputSyncRoomKey">Sincronización Nube Cloudflare KV (celular ↔ PC)</label>
+          <div style="display:flex;gap:6px;">
+            <input id="inputSyncRoomKey" type="text" placeholder="Clave equipo (ej: maruz-jeancarlos)" style="flex:1;" />
+            <button id="btnSyncPush" class="btn" type="button">☁️ Subir</button>
+            <button id="btnSyncPull" class="btn" type="button">⬇️ Bajar</button>
           </div>
         </div>
-      </div>
-      <div class="modal-footer">
-        <button id="btnSaveAiConfig" class="btn btn-moss" type="button">Guardar configuración</button>
+
+        <div style="display:flex;gap:8px;">
+          <button id="btnExportBackup" class="btn" type="button" style="flex:1;">📤 Exportar JSON</button>
+          <label class="btn" style="flex:1;cursor:pointer;">
+            📥 Importar JSON
+            <input id="inputImportBackup" type="file" accept="application/json" style="display:none;" />
+          </label>
+        </div>
       </div>
     </div>
   </div>
 
-  <!-- ==================== MODAL: MATRIZ MAESTRA DE INSTRUCCIONES ==================== -->
-  <div id="modalMatrix" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="titleMatrix">
-    <div class="modal-card wide">
-      <div class="modal-header">
-        <h2 id="titleMatrix">Matriz Maestra · Instrucciones de Comportamiento Maruz</h2>
-        <button class="modal-close" data-close-modal="modalMatrix" type="button" aria-label="Cerrar">✕</button>
+  <!-- ==================== SHEET: PORTAFOLIO 24 PROYECTOS ==================== -->
+  <div id="sheetPortfolio" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="titlePortfolio">
+    <div class="bottom-sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <h2 id="titlePortfolio">24 Proyectos · capacitacion.grok.me</h2>
+        <button class="icon-btn" data-close-sheet="sheetPortfolio" type="button" aria-label="Cerrar">✕</button>
       </div>
-      <div class="modal-body">
-        <div class="form-grid">
-          <div class="form-field">
-            <label for="mxAdvisorName">Nombre del asesor (primera persona)</label>
+      <div class="sheet-body">
+        <div class="field">
+          <input id="inputPortfolioSearch" type="search" placeholder="Filtrar proyecto o vereda..." />
+        </div>
+        <div class="resource-chips">
+          <a class="resource-chip" href="https://capacitacion.grok.me" target="_blank" rel="noopener">🌐 capacitacion.grok.me ↗</a>
+          <a class="resource-chip" href="https://inversoramaruzsas.github.io/Maruz/" target="_blank" rel="noopener">🗺️ Atlas Maruz ↗</a>
+        </div>
+        <div id="portfolioList" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== SHEET: 14 CIERRES Y CALIBRACIÓN ==================== -->
+  <div id="sheetCalibration" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="titleCalibration">
+    <div class="bottom-sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <h2 id="titleCalibration">Calibración y 14 Cierres Efectivos</h2>
+        <button class="icon-btn" data-close-sheet="sheetCalibration" type="button" aria-label="Cerrar">✕</button>
+      </div>
+      <div class="sheet-body">
+        <div id="calibSummary" class="status-box"></div>
+        <div id="closings14List" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== SHEET: MATRIZ MAESTRA EDITABLE ==================== -->
+  <div id="sheetMatrix" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="titleMatrix">
+    <div class="bottom-sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <h2 id="titleMatrix">Matriz Maestra de Comportamiento</h2>
+        <button class="icon-btn" data-close-sheet="sheetMatrix" type="button" aria-label="Cerrar">✕</button>
+      </div>
+      <div class="sheet-body">
+        <div class="field-row-2">
+          <div class="field">
+            <label for="mxAdvisorName">Asesor</label>
             <input id="mxAdvisorName" type="text" />
           </div>
-          <div class="form-field">
-            <label for="mxOfficeAddress">Dirección de la oficina</label>
+          <div class="field">
+            <label for="mxOfficeAddress">Oficina</label>
             <input id="mxOfficeAddress" type="text" />
           </div>
-          <div class="form-field full">
-            <label for="mxShalomHighlight">Novedad y precios priorizados (Shalom)</label>
-            <textarea id="mxShalomHighlight" rows="4"></textarea>
-          </div>
-          <div class="form-field full">
-            <label for="mxMasterRules">Reglas de comportamiento (#1 a #5 · Estructura, Citas, Vehículo, Regla &gt; )</label>
-            <textarea id="mxMasterRules" rows="10"></textarea>
-          </div>
+        </div>
+        <div class="field">
+          <label for="mxShalomHighlight">Precios Novedad Shalom</label>
+          <textarea id="mxShalomHighlight" rows="4"></textarea>
+        </div>
+        <div class="field">
+          <label for="mxMasterRules">Reglas #1 a #5</label>
+          <textarea id="mxMasterRules" rows="7"></textarea>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button id="btnResetMatrix" class="btn" type="button">Restaurar</button>
+          <button id="btnSaveMatrix" class="btn btn-primary" type="button" style="flex:1;">Guardar Matriz</button>
         </div>
       </div>
-      <div class="modal-footer">
-        <button id="btnResetMatrix" class="btn" type="button">Restaurar matriz oficial</button>
-        <button id="btnSaveMatrix" class="btn btn-primary" type="button">Guardar matriz maestra</button>
-      </div>
     </div>
   </div>
 
-  <!-- ==================== MODAL: PORTAFOLIO 24 PROYECTOS + CAPACITACION.GROK.ME ==================== -->
-  <div id="modalPortfolio" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="titlePortfolio">
-    <div class="modal-card wide">
-      <div class="modal-header">
-        <h2 id="titlePortfolio">Portafolio Inversora Maruz (24 Proyectos + capacitacion.grok.me)</h2>
-        <button class="modal-close" data-close-modal="modalPortfolio" type="button" aria-label="Cerrar">✕</button>
-      </div>
-      <div class="modal-body">
-        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between;">
-          <input id="inputPortfolioSearch" type="search" placeholder="Filtrar proyecto o vereda..." style="flex: 1; min-width: 220px; padding: 8px 11px; border-radius: 9px; border: 1px solid var(--line-strong); background: var(--paper);" />
-          <div style="display: flex; gap: 6px;">
-            <a class="btn" href="https://capacitacion.grok.me" target="_blank" rel="noopener">🌐 Abrir capacitacion.grok.me</a>
-            <a class="btn" href="https://inversoramaruzsas.github.io/Maruz/" target="_blank" rel="noopener">🗺️ Abrir Atlas Maruz</a>
-          </div>
-        </div>
-        <div id="portfolioGrid" class="portfolio-grid"></div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ==================== MODAL: CALIBRACIÓN E ÍNDICE DE CIERRES (14 CIERRES EFECTIVOS) ==================== -->
-  <div id="modalCalibration" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="titleCalibration">
-    <div class="modal-card wide">
-      <div class="modal-header">
-        <h2 id="titleCalibration">Calibración de Respuestas y los 14 Cierres Efectivos</h2>
-        <button class="modal-close" data-close-modal="modalCalibration" type="button" aria-label="Cerrar">✕</button>
-      </div>
-      <div class="modal-body">
-        <div id="calibrationKpis" class="kpi-strip"></div>
-        <div id="calibrationRanking" class="status-box"></div>
-        <h3 style="margin: 4px 0 0; font-family: var(--font-display); font-size: 1rem;">Catálogo de los 14 Cierres de Venta Efectivos</h3>
-        <div id="closings14Grid" class="closings-list"></div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ==================== MODAL: LIGHTBOX DE IMAGEN ==================== -->
-  <div id="modalLightbox" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Vista ampliada de captura">
-    <div style="position: relative; text-align: center;">
-      <img id="lightboxImg" class="lightbox-img" alt="Captura ampliada" />
-      <div style="margin-top: 10px;">
-        <button class="btn btn-primary" data-close-modal="modalLightbox" type="button">Cerrar vista</button>
-      </div>
-    </div>
+  <!-- ==================== LIGHTBOX CAPTURAS ==================== -->
+  <div id="lightboxWrap" class="lightbox-wrap" role="dialog" aria-modal="true" aria-label="Captura ampliada">
+    <img id="lightboxImg" alt="Captura ampliada" />
+    <button id="btnCloseLightbox" class="btn btn-primary" type="button">Cerrar</button>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script src="assets/js/catalog.js"></script>
+  <script src="assets/js/alerts.js"></script>
   <script src="assets/js/storage.js"></script>
   <script src="assets/js/engine.js"></script>
   <script src="assets/js/app.js"></script>

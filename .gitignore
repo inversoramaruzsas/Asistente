@@ -4,3 +4,9 @@ _site/
 .dev.vars
 .DS_Store
 Thumbs.db
+bridge/.env
+bridge/*.db
+bridge/*.db-journal
+bridge/asistente_chrome_profile/
+bridge/__pycache__/
+

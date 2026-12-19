@@ -129,6 +129,7 @@ window.MARUZ_SYNC = (() => {
         mergedClients.push({
           ...other,
           ...winner,
+          pendingWaInbound: winner.pendingWaInbound !== undefined ? winner.pendingWaInbound : other.pendingWaInbound || null,
           messages: mergeMessages(loc.messages, rem.messages)
         });
       }

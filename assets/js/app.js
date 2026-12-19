@@ -42,6 +42,8 @@
   let autoPushTimer = null;
   let isSyncingNow = false;
   let lastCloudSyncAt = null;
+  let localBridgeUrl = "http://127.0.0.1:8765";
+  let bridgePollTimer = null;
 
   const bubbleTabState = {};
   const seenNotifIds = new Set();
@@ -112,6 +114,13 @@
     return DATA.STAGES.find((s) => s.id === stageId) || DATA.STAGES[0];
   }
 
+  function getSyncApiBase() {
+    if (cloudHealth.platform === "local-bridge") {
+      return cloudHealth.baseUrl || "";
+    }
+    return ENGINE.getWorkerApiBase(aiConfig);
+  }
+
   function updateSyncIndicator(stateOverride = null) {
     const btn = $("btnSyncIndicator");
     const txt = $("syncPillText");
@@ -125,7 +134,7 @@
     }
 
     if (cloudHealth.kv) {
-      txt.textContent = "☁️ Nube";
+      txt.textContent = cloudHealth.platform === "local-bridge" ? "☁️ Sync PC" : "☁️ Nube";
       btn.classList.add("is-live");
       btn.classList.remove("is-warn");
     } else {
@@ -144,7 +153,7 @@
       isSyncingNow = true;
       try {
         await SYNC.pushToCloud({
-          workerBase: ENGINE.getWorkerApiBase(aiConfig),
+          workerBase: getSyncApiBase(),
           state: appState,
           aiConfig
         });
@@ -163,7 +172,7 @@
     isSyncingNow = true;
     try {
       const { mergedState, restoredAi, hadRemote } = await SYNC.pullFromCloud({
-        workerBase: ENGINE.getWorkerApiBase(aiConfig),
+        workerBase: getSyncApiBase(),
         localState: appState,
         aiConfig
       });
@@ -177,18 +186,17 @@
         lastCloudSyncAt = new Date().toISOString();
         renderAllMainViews();
         if (openChatClientId) renderChatView();
-        if (!silent) showToast("☁️ Datos y configuración sincronizados desde la nube.");
+        if (!silent) showToast("☁️ Datos y configuración sincronizados.");
       } else {
-        // Primer arranque en la nube: sube estado inicial para que otros dispositivos lo vean
         await SYNC.pushToCloud({
-          workerBase: ENGINE.getWorkerApiBase(aiConfig),
+          workerBase: getSyncApiBase(),
           state: appState,
           aiConfig
         });
         lastCloudSyncAt = new Date().toISOString();
       }
     } catch (err) {
-      if (!silent) showToast(`Sync nube: ${err.message}`);
+      if (!silent) showToast(`Sync: ${err.message}`);
     } finally {
       isSyncingNow = false;
       updateSyncIndicator();
@@ -200,32 +208,64 @@
     scheduleAutoCloudPush();
   }
 
-  /* ==================== RELOJ Y CLOUDFLARE HEALTH ==================== */
+  /* ==================== RELOJ Y CLOUDFLARE / PUENTE LOCAL HEALTH ==================== */
 
   function updateTopbarClock() {
     const sched = ENGINE.getYopalSchedule();
     $("topbarClockSub").textContent = `Yopal · ${sched.timeDisplay} · Urgente: ${sched.urgentSingle}`;
   }
 
+  async function fetchHealthWithTimeout(url, timeoutMs = 2000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, { cache: "no-store", signal: ctrl.signal });
+      if (!resp.ok) return null;
+      const json = await resp.json();
+      return json && json.ok ? json : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function probeCloudflareHealth() {
     const workerBase = ENGINE.getWorkerApiBase(aiConfig);
-    if (!workerBase && (window.location.hostname.endsWith("github.io") || window.location.protocol === "file:")) {
-      cloudHealth = { ok: false, ai: false, kv: false };
-      updateAiPill();
-      updateSyncIndicator();
-      return;
+    let found = null;
+    let foundBase = "";
+
+    // 1) Probar Worker Cloudflare configurado o mismo origen (si no es github.io ni file:)
+    if (workerBase) {
+      found = await fetchHealthWithTimeout(`${workerBase}/api/health`, 2500);
+      foundBase = workerBase;
+    } else if (!window.location.hostname.endsWith("github.io") && window.location.protocol !== "file:") {
+      found = await fetchHealthWithTimeout(`/api/health`, 1800);
+      foundBase = "";
     }
-    try {
-      const resp = await fetch(`${workerBase}/api/health`, { cache: "no-store" });
-      if (resp.ok) {
-        const json = await resp.json();
-        if (json && json.ok) {
-          cloudHealth = { ok: true, ai: Boolean(json.ai), kv: Boolean(json.kv) };
-        }
+
+    // 2) Si no hay Worker Cloudflare, probar automáticamente el Puente Local PC (SQLite + Chrome QR)
+    if (!found && localBridgeUrl) {
+      const candidate = localBridgeUrl.replace(/\/+$/, "");
+      if (window.location.origin !== candidate) {
+        found = await fetchHealthWithTimeout(`${candidate}/api/health`, 1400);
+        if (found) foundBase = candidate;
       }
-    } catch {
-      cloudHealth = { ok: false, ai: false, kv: false };
     }
+
+    if (found) {
+      cloudHealth = {
+        ok: true,
+        platform: found.platform || "cloudflare-workers",
+        ai: Boolean(found.ai),
+        kv: Boolean(found.kv),
+        bridge: Boolean(found.bridge),
+        baseUrl: foundBase
+      };
+    } else {
+      cloudHealth = { ok: false, platform: "", ai: false, kv: false, bridge: false, baseUrl: "" };
+    }
+
     updateAiPill();
     updateSyncIndicator();
     if (cloudHealth.kv) {
@@ -327,11 +367,13 @@
   function closeSheet(sheetId) {
     const el = $(sheetId);
     if (el) el.classList.remove("open");
+    if (sheetId === "sheetWaBridge") stopBridgePoll();
   }
 
   function closeAllSheets() {
     document.querySelectorAll(".sheet-backdrop.open").forEach((el) => el.classList.remove("open"));
     $("lightboxWrap").classList.remove("open");
+    stopBridgePoll();
   }
 
   function openClientChat(clientId, pushHistory = true) {
@@ -624,7 +666,7 @@
         const actionsHtml = n.quickActions
           .map(
             (a) =>
-              `<button class="notif-action-btn" type="button" data-notif-action="${escapeHtml(a.id)}" data-client-id="${escapeHtml(n.clientId)}" data-next-stage="${escapeHtml(a.nextStage || "")}" data-snooze="${a.snoozeHours || 0}" data-note="${escapeHtml(a.note || "")}" data-open-chat="${a.openChat ? "1" : ""}" data-open-rem="${a.openReminder ? "1" : ""}" data-open-sched="${a.openSchedule ? "1" : ""}">${escapeHtml(a.label)}</button>`
+              `<button class="notif-action-btn" type="button" data-notif-action="${escapeHtml(a.id)}" data-client-id="${escapeHtml(n.clientId)}" data-next-stage="${escapeHtml(a.nextStage || "")}" data-snooze="${a.snoozeHours || 0}" data-note="${escapeHtml(a.note || "")}" data-open-chat="${a.openChat ? "1" : ""}" data-open-rem="${a.openReminder ? "1" : ""}" data-open-sched="${a.openSchedule ? "1" : ""}" data-suggest-wa="${a.suggestWaReply ? "1" : ""}" data-clear-inbound="${a.clearInbound ? "1" : ""}">${escapeHtml(a.label)}</button>`
           )
           .join("");
 
@@ -1011,19 +1053,32 @@
     }
 
     // Modo RESPONDER (IA)
-    const mode = forcedMode || "client";
-    if (!rawText && !stagedChatImages.length && mode !== "reminder") {
+    const isSuggestInbound = forcedMode === "suggest_inbound";
+    const mode = isSuggestInbound ? "client" : forcedMode || "client";
+    let effectiveInput = rawText;
+
+    if (isSuggestInbound) {
+      if (!effectiveInput) {
+        const lastInbound = [...(client.messages || [])]
+          .reverse()
+          .find((m) => m.role === "client" || m.role === "context_client" || m.role === "history_client");
+        effectiveInput =
+          client.pendingWaInbound?.text ||
+          lastInbound?.text ||
+          "Analiza el último mensaje del cliente y genera la mejor respuesta y siguiente paso.";
+      }
+    } else if (!effectiveInput && !stagedChatImages.length && mode !== "reminder") {
       // Si el cliente YA tiene contexto cargado, permite pedir análisis del historial con 1 toque
       if (client.messages.length > 0) {
-        return sendInActiveChat("Analiza el historial cargado y dame la mejor respuesta para enviar ahora al cliente.", "client");
+        return sendInActiveChat(null, "suggest_inbound");
       }
       showToast("Escribe lo que habló el cliente o adjunta una captura.");
       inputEl.focus();
       return;
     }
 
-    if (rawText) {
-      const detected = DATA.detectProjectFromText(rawText, null);
+    if (effectiveInput) {
+      const detected = DATA.detectProjectFromText(effectiveInput, null);
       if (detected) client.projectId = detected.id;
     }
 
@@ -1042,16 +1097,17 @@
       });
     }
 
-    if (mode !== "reminder" || rawText || firstImg) {
+    if (!isSuggestInbound && (mode !== "reminder" || effectiveInput || firstImg)) {
       client.messages.push({
         id: `msg_${Date.now()}_u`,
         role: mode === "feedback" ? "feedback" : "client",
-        text: rawText || (mode === "reminder" ? "Generar recordación de cita." : ""),
+        text: effectiveInput || (mode === "reminder" ? "Generar recordación de cita." : ""),
         imageDataUrl: firstImg,
         createdAt: nowIso
       });
     }
 
+    client.pendingWaInbound = null;
     inputEl.value = "";
     inputEl.style.height = "auto";
     clearStagedImages();
@@ -1070,7 +1126,7 @@
         project: proj,
         matrix: appState.matrix,
         aiConfig,
-        userInput: rawText,
+        userInput: effectiveInput,
         mode,
         imageDataUrl: firstImg,
         allClients: appState.clients,
@@ -1361,15 +1417,114 @@
 
     const syncBox = $("cloudSyncStatusBox");
     if (syncBox) {
-      if (cloudHealth.kv) {
+      if (cloudHealth.kv && cloudHealth.platform === "local-bridge") {
+        syncBox.className = "status-box ok";
+        syncBox.innerHTML = `<strong>☁️ Sincronización automática ACTIVA (Puente SQLite en tu PC)</strong> · Todos los navegadores de tu equipo (Chrome, Edge, Brave, Opera) comparten automáticamente tus clientes, historiales, Gantt y API Key cifrada.${lastCloudSyncAt ? ` Última sync: ${escapeHtml(formatWaListTime(lastCloudSyncAt))}.` : ""}`;
+      } else if (cloudHealth.kv) {
         syncBox.className = "status-box ok";
         syncBox.innerHTML = `<strong>☁️ Sincronización automática ACTIVA (Cloudflare KV)</strong> · Tus clientes, chats, Gantt y API Key cifrada se guardan automáticamente en la nube entre todos tus navegadores y celulares.${lastCloudSyncAt ? ` Última sync: ${escapeHtml(formatWaListTime(lastCloudSyncAt))}.` : ""}`;
       } else {
         syncBox.className = "status-box";
-        syncBox.innerHTML = `<strong>💾 Guardado solo en este navegador.</strong> Por seguridad, los navegadores no comparten su memoria entre sí. Para ver tus chats y API Key automáticamente en otro navegador o celular: despliega en <strong>Cloudflare Workers con KV</strong> (o pega arriba la URL de tu Worker), o usa el <strong>enlace privado</strong> de abajo para llevar tu API Key en 1 toque.`;
+        syncBox.innerHTML = `<strong>💾 Guardado solo en este navegador.</strong> Para sincronizar automáticamente entre todos los navegadores de tu PC ejecuta <code>bridge\\iniciar_puente.bat</code>, o despliega en <strong>Cloudflare Workers con KV</strong> para sincronizar también con tu celular.`;
       }
     }
     openSheet("sheetAiConfig");
+  }
+
+  /* ==================== SHEET: PUENTE WHATSAPP WEB (QR SOLO LECTURA) ==================== */
+
+  function getBridgeBaseUrl() {
+    const inp = $("inputBridgeUrl");
+    const raw = (inp?.value || localBridgeUrl || "http://127.0.0.1:8765").trim().replace(/\/+$/, "");
+    if (window.location.origin === raw) return "";
+    return raw;
+  }
+
+  function stopBridgePoll() {
+    clearInterval(bridgePollTimer);
+    bridgePollTimer = null;
+  }
+
+  async function refreshBridgePanel() {
+    const sheet = $("sheetWaBridge");
+    if (!sheet || !sheet.classList.contains("open")) {
+      stopBridgePoll();
+      return;
+    }
+
+    const base = getBridgeBaseUrl();
+    const statusBox = $("waBridgeStatusBox");
+    const qrBox = $("waBridgeQrBox");
+    const evList = $("waBridgeEventsList");
+
+    try {
+      const [stResp, qrResp] = await Promise.all([
+        fetch(`${base}/api/bridge/status`, { cache: "no-store" }),
+        fetch(`${base}/api/bridge/qr`, { cache: "no-store" })
+      ]);
+      if (!stResp.ok) throw new Error(`HTTP ${stResp.status}`);
+      const st = await stResp.json();
+      const qr = qrResp.ok ? await qrResp.json() : {};
+
+      if (st.status === "connected") {
+        statusBox.className = "status-box ok";
+        statusBox.innerHTML = `<strong>🟢 WhatsApp Web conectado (Solo lectura)</strong> · Chrome aislado CDP <code>${st.cdpPort}</code> · Mensajes correlacionados: <strong>${st.messagesSynced || 0}</strong>${st.lastScanAt ? ` · Último escaneo: ${escapeHtml(formatWaListTime(st.lastScanAt))}` : ""}.`;
+        qrBox.innerHTML = `<strong style="color:var(--wa-green-dark);font-size:0.95rem;">✅ Sesión WhatsApp Business activa</strong>
+          <div class="hint">El puente está observando novedades en modo solo lectura (sin responder en WhatsApp) y enviando alertas a tu campanita de Notificaciones.</div>`;
+      } else if (st.status === "awaiting_qr" && qr.qrDataUrl) {
+        statusBox.className = "status-box";
+        statusBox.innerHTML = `<strong>🟡 Esperando escaneo de QR oficial</strong> · ${escapeHtml(st.detail || "")}`;
+        qrBox.innerHTML = `<strong style="font-size:0.86rem;">Escanea este QR desde WhatsApp Business</strong>
+          <img src="${qr.qrDataUrl}" alt="Código QR oficial de WhatsApp Web" />
+          <div class="hint">WhatsApp Business → Menú (⋮) → Dispositivos vinculados → Vincular dispositivo</div>`;
+      } else if (st.status === "starting") {
+        statusBox.className = "status-box";
+        statusBox.innerHTML = `<strong>⏳ Iniciando Chrome aislado...</strong> · ${escapeHtml(st.detail || "")}`;
+        qrBox.innerHTML = `<strong>Cargando QR oficial de WhatsApp Web...</strong><div class="hint">Espera unos segundos mientras abre el perfil dedicado (CDP ${st.cdpPort}).</div>`;
+      } else if (st.status === "error") {
+        statusBox.className = "status-box";
+        statusBox.style.borderColor = "#dc2626";
+        statusBox.innerHTML = `<strong>⚠️ Aviso del puente:</strong> ${escapeHtml(st.detail || "Revisa la consola del puente.")}`;
+      } else {
+        statusBox.className = "status-box ok";
+        statusBox.innerHTML = `<strong>✅ Puente local SQLite conectado</strong> · ${escapeHtml(st.detail || "Listo para iniciar Chrome aislado y mostrar el QR oficial.")}`;
+        qrBox.innerHTML = `<strong>Listo para vincular WhatsApp Web</strong><div class="hint">Pulsa <strong>▶️ Iniciar Chrome (QR)</strong> para cargar el QR oficial aquí mismo.</div>`;
+      }
+
+      const events = st.recentEvents || [];
+      evList.innerHTML = events.length
+        ? events
+            .map(
+              (ev) => `<div class="bridge-event-item">
+                <strong>📱 ${escapeHtml(STORAGE.formatPhoneDisplay(ev.phone_id))}</strong> ${ev.contact_name ? `(${escapeHtml(ev.contact_name)})` : ""} · <span class="hint">${escapeHtml(formatWaListTime(ev.captured_at))}</span>
+                <div style="margin-top:2px;">${escapeHtml(ev.message_text)}</div>
+              </div>`
+            )
+            .join("")
+        : `<div class="hint">Aún no hay mensajes correlacionados en esta sesión.</div>`;
+
+      // Si hubo eventos nuevos, sincroniza el estado en pantalla
+      if (cloudHealth.kv) autoPullCloud(true);
+    } catch {
+      statusBox.className = "status-box";
+      statusBox.innerHTML = `<strong>⚪ Puente local apagado</strong> · Ejecuta <code>bridge\\iniciar_puente.bat</code> en tu PC Windows 11 (puerto <code>8765</code>) para activar el QR de WhatsApp Web y la sincronización SQLite entre todos tus navegadores.`;
+      qrBox.innerHTML = `<strong>Puente local no detectado en ${escapeHtml(base || window.location.origin)}</strong>
+        <div class="hint">Cuando ejecutes <code>bridge\\iniciar_puente.bat</code> en tu PC, este panel mostrará automáticamente el QR oficial para escanear.</div>`;
+      evList.innerHTML = "";
+    }
+  }
+
+  function openBridgeSheet() {
+    if ($("inputBridgeUrl")) {
+      $("inputBridgeUrl").value =
+        cloudHealth.platform === "local-bridge"
+          ? cloudHealth.baseUrl || window.location.origin
+          : localBridgeUrl;
+    }
+    openSheet("sheetWaBridge");
+    refreshBridgePanel();
+    stopBridgePoll();
+    bridgePollTimer = setInterval(refreshBridgePanel, 2500);
   }
 
   function renderPortfolioList(q = "") {
@@ -1437,6 +1592,7 @@
       const openSheets = document.querySelectorAll(".sheet-backdrop.open");
       if (openSheets.length) {
         openSheets.forEach((s) => s.classList.remove("open"));
+        stopBridgePoll();
         return;
       }
       if ($("lightboxWrap").classList.contains("open")) {
@@ -1648,14 +1804,18 @@
     cfg.syncRoomKey = room;
     aiConfig = cfg;
     STORAGE.saveAiConfig(aiConfig);
-    const workerBase = ENGINE.getWorkerApiBase(aiConfig);
+    const workerBase = getSyncApiBase();
 
     try {
       if (dir === "push") {
         await SYNC.pushToCloud({ workerBase, state: appState, aiConfig });
         lastCloudSyncAt = new Date().toISOString();
         updateSyncIndicator();
-        showToast("☁️ Clientes, chats y API Key cifrada subidos a Cloudflare KV.");
+        showToast(
+          cloudHealth.platform === "local-bridge"
+            ? "☁️ Clientes, chats y API Key cifrada guardados en SQLite local."
+            : "☁️ Clientes, chats y API Key cifrada subidos a Cloudflare KV."
+        );
       } else {
         const { mergedState, restoredAi, hadRemote } = await SYNC.pullFromCloud({
           workerBase,
@@ -1676,7 +1836,7 @@
         renderAllMainViews();
         if (openChatClientId) renderChatView();
         openAiSheet();
-        showToast("⬇️ Memoria y configuración descargadas desde Cloudflare KV.");
+        showToast("⬇️ Memoria y configuración sincronizadas.");
       }
     } catch (err) {
       showToast(err.message);
@@ -1695,6 +1855,64 @@
     $("btnOpenAiQuick").addEventListener("click", openAiSheet);
     $("aiOfflineBanner").addEventListener("click", openAiSheet);
     $("btnOpenToolsMenu").addEventListener("click", () => openSheet("sheetToolsMenu"));
+
+    $("menuGoBridge").addEventListener("click", () => {
+      closeSheet("sheetToolsMenu");
+      openBridgeSheet();
+    });
+    $("btnOpenBridgeFromNotifs").addEventListener("click", openBridgeSheet);
+
+    $("btnBridgeStart").addEventListener("click", async () => {
+      const base = getBridgeBaseUrl();
+      try {
+        const resp = await fetch(`${base}/api/bridge/start`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ room: SYNC.getRoomKey(aiConfig) })
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        showToast("▶️ Iniciando Chrome aislado para QR de WhatsApp Web...");
+        refreshBridgePanel();
+      } catch {
+        showToast("Ejecuta bridge\\iniciar_puente.bat en tu PC Windows 11 primero.");
+      }
+    });
+
+    $("btnBridgeScan").addEventListener("click", async () => {
+      const base = getBridgeBaseUrl();
+      try {
+        const resp = await fetch(`${base}/api/bridge/scan-now`, { method: "POST" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        showToast("🔄 Escaneo manual solicitado al puente.");
+        setTimeout(refreshBridgePanel, 900);
+      } catch {
+        showToast("No se pudo contactar al puente local.");
+      }
+    });
+
+    $("btnBridgeStop").addEventListener("click", async () => {
+      const base = getBridgeBaseUrl();
+      try {
+        const resp = await fetch(`${base}/api/bridge/stop`, { method: "POST" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        showToast("⏹️ Observador detenido (tus datos siguen en SQLite).");
+        refreshBridgePanel();
+      } catch {
+        showToast("No se pudo contactar al puente local.");
+      }
+    });
+
+    $("btnBridgeReconnect").addEventListener("click", async () => {
+      const raw = ($("inputBridgeUrl").value || "").trim().replace(/\/+$/, "");
+      if (raw) localBridgeUrl = raw;
+      await probeCloudflareHealth();
+      await refreshBridgePanel();
+      showToast(
+        cloudHealth.platform === "local-bridge"
+          ? "✅ Puente local SQLite conectado."
+          : "No se detectó el puente en esa dirección."
+      );
+    });
 
     $("menuGoAi").addEventListener("click", () => {
       closeSheet("sheetToolsMenu");
@@ -1720,7 +1938,10 @@
     });
     document.querySelectorAll(".sheet-backdrop").forEach((bd) => {
       bd.addEventListener("click", (e) => {
-        if (e.target === bd) bd.classList.remove("open");
+        if (e.target === bd) {
+          bd.classList.remove("open");
+          if (bd.id === "sheetWaBridge") stopBridgePoll();
+        }
       });
     });
 
@@ -1925,6 +2146,15 @@
       const client = getClientById(act.dataset.clientId);
       if (!client) return;
 
+      if (act.dataset.suggestWa === "1") {
+        const inboundText = client.pendingWaInbound?.text || null;
+        client.pendingWaInbound = null;
+        client.updatedAt = new Date().toISOString();
+        persist();
+        openClientChat(client.id);
+        sendInActiveChat(inboundText, "suggest_inbound");
+        return;
+      }
       if (act.dataset.openChat === "1") {
         openClientChat(client.id);
         return;
@@ -1940,6 +2170,9 @@
       }
 
       const nowIso = new Date().toISOString();
+      if (act.dataset.clearInbound === "1") {
+        client.pendingWaInbound = null;
+      }
       if (act.dataset.nextStage) {
         client.stage = act.dataset.nextStage;
         if (["visita_terreno", "pronto_cierre"].includes(client.stage) && !client.visitedAt) {
@@ -2314,7 +2547,7 @@
       showToast("✅ API Key y configuración cargadas automáticamente en este navegador.");
     }
 
-    // Sincronización automática al volver a la pestaña/app y cada 35s si Cloudflare KV está activo
+    // Sincronización automática al volver a la pestaña/app
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         updateTopbarClock();
@@ -2322,10 +2555,20 @@
       }
     });
 
+    // Polling rápido (8s) para el Puente Local PC (novedades de WhatsApp en tiempo casi real)
+    setInterval(() => {
+      if (cloudHealth.kv && cloudHealth.platform === "local-bridge") {
+        autoPullCloud(true);
+      }
+    }, 8000);
+
+    // Reloj Yopal + sincronización remota (Cloudflare KV) cada 35s
     setInterval(() => {
       updateTopbarClock();
       renderAllMainViews();
-      if (cloudHealth.kv) autoPullCloud(true);
+      if (cloudHealth.kv && cloudHealth.platform !== "local-bridge") {
+        autoPullCloud(true);
+      }
     }, 35000);
   }
 

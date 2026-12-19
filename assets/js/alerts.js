@@ -83,6 +83,33 @@ window.MARUZ_ALERTS = (() => {
     const projName = window.MARUZ_DATA.getProjectById(client.projectId)?.name || "Shalom";
     const slotTxt = client.appointmentSlot || "hora por definir";
 
+    // 0. NUEVO MENSAJE ENTRANTE DESDE WHATSAPP WEB (PUENTE SOLO LECTURA) -> MÁXIMA PRIORIDAD
+    if (client.pendingWaInbound && client.pendingWaInbound.text) {
+      const snippet = String(client.pendingWaInbound.text).trim().slice(0, 140);
+      return {
+        level: "critical",
+        score: 120,
+        badge: "Nuevo msg WhatsApp",
+        colorClass: "urgency-red",
+        hoursToAppt,
+        hoursSinceUpdate,
+        notification: {
+          id: `notif_wa_${client.id}_${client.pendingWaInbound.receivedAt || "new"}`,
+          clientId: client.id,
+          phoneDisplay,
+          projName,
+          severity: "critical",
+          tag: "📲 Nuevo WhatsApp · Sugerir respuesta",
+          question: `Llegó mensaje de ${phoneDisplay} (${projName}): "${snippet}". ¿Genero la recomendación de respuesta y siguiente paso para copiar?`,
+          quickActions: [
+            { id: "suggest_wa", label: "🤖 Generar sugerencia ahora", suggestWaReply: true },
+            { id: "open_wa_chat", label: "💬 Ver chat", openChat: true },
+            { id: "mark_wa_done", label: "✓ Ya respondí", clearInbound: true, snoozeHours: 4, note: "Mensaje entrante de WhatsApp marcado como atendido." }
+          ]
+        }
+      };
+    }
+
     if (client.stage === "cerrado") {
       return {
         level: "normal",
@@ -332,7 +359,9 @@ window.MARUZ_ALERTS = (() => {
         osc.stop(now + n.start + n.dur + 0.02);
       });
 
-      if (navigator.vibrate) navigator.vibrate([40, 40, 60]);
+      if (navigator.vibrate && (!navigator.userActivation || navigator.userActivation.hasBeenActive)) {
+        navigator.vibrate([40, 40, 60]);
+      }
       return true;
     } catch {
       return false;

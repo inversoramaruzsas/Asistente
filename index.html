@@ -103,9 +103,10 @@
             <strong style="font-size:0.94rem;">Seguimiento Activo</strong>
             <div class="hint">Te pregunto por tus citas y clientes; respóndeme rápido para actualizar memoria.</div>
           </div>
-          <div style="display:flex;gap:6px;">
-            <button id="btnToggleSound" class="btn" type="button" style="padding:6px 10px;font-size:0.76rem;">🔊 Sonido ON</button>
-            <button id="btnTestChime" class="btn" type="button" style="padding:6px 10px;font-size:0.76rem;">🔔 Probar</button>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button id="btnOpenBridgeFromNotifs" class="btn" type="button" style="padding:6px 10px;font-size:0.75rem;">📲 Puente QR</button>
+            <button id="btnToggleSound" class="btn" type="button" style="padding:6px 10px;font-size:0.75rem;">🔊 Sonido ON</button>
+            <button id="btnTestChime" class="btn" type="button" style="padding:6px 10px;font-size:0.75rem;">🔔 Probar</button>
           </div>
         </div>
 
@@ -377,10 +378,52 @@
       </div>
       <div class="sheet-body">
         <div class="menu-list">
-          <button id="menuGoAi" class="menu-list-btn" type="button"><span>🤖 IA, API Key y Cloudflare Sync</span><span>›</span></button>
+          <button id="menuGoBridge" class="menu-list-btn" type="button"><span>📲 Puente WhatsApp Web (QR · Solo lectura)</span><span>›</span></button>
+          <button id="menuGoAi" class="menu-list-btn" type="button"><span>🤖 IA, API Key y Sincronización</span><span>›</span></button>
           <button id="menuGoPortfolio" class="menu-list-btn" type="button"><span>🗺️ Portafolio 24 Proyectos + capacitacion.grok.me</span><span>›</span></button>
           <button id="menuGoCalibration" class="menu-list-btn" type="button"><span>📈 Calibración y 14 Cierres Efectivos</span><span>›</span></button>
           <button id="menuGoMatrix" class="menu-list-btn" type="button"><span>🧭 Editar Matriz Maestra y Precios Shalom</span><span>›</span></button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== SHEET: PUENTE LOCAL WHATSAPP WEB (QR SOLO LECTURA) ==================== -->
+  <div id="sheetWaBridge" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="titleWaBridge">
+    <div class="bottom-sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <h2 id="titleWaBridge">Puente WhatsApp Web (QR · Solo lectura)</h2>
+        <button class="icon-btn" data-close-sheet="sheetWaBridge" type="button" aria-label="Cerrar">✕</button>
+      </div>
+      <div class="sheet-body">
+        <div id="waBridgeStatusBox" class="status-box">
+          Verificando puente local en http://127.0.0.1:8765...
+        </div>
+
+        <div id="waBridgeQrBox" class="qr-stage-box">
+          <strong style="font-size:0.86rem;">QR Oficial de WhatsApp Web</strong>
+          <div class="hint">Ejecuta <code>bridge\iniciar_puente.bat</code> en tu PC Windows 11 y toca <strong>Iniciar Chrome (QR)</strong> para escanear desde WhatsApp Business.</div>
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="btnBridgeStart" class="btn btn-primary" type="button" style="flex:1;">▶️ Iniciar Chrome (QR)</button>
+          <button id="btnBridgeScan" class="btn" type="button">🔄 Escanear</button>
+          <button id="btnBridgeStop" class="btn btn-danger" type="button">⏹️ Detener</button>
+        </div>
+
+        <div class="field">
+          <label for="inputBridgeUrl">Dirección del puente local (PC Windows 11)</label>
+          <div style="display:flex;gap:6px;">
+            <input id="inputBridgeUrl" type="url" value="http://127.0.0.1:8765" style="flex:1;" />
+            <button id="btnBridgeReconnect" class="btn" type="button">Conectar</button>
+          </div>
+          <span class="hint">Chrome aislado en puerto CDP <code>9335</code> (sin conflicto con tu bot Meta <code>9333</code>). Nunca envía mensajes en WhatsApp; solo lee novedades, las guarda en SQLite y sugiere respuestas aquí.</span>
+        </div>
+
+        <div class="field">
+          <label>Últimas novedades correlacionadas desde WhatsApp Web</label>
+          <div id="waBridgeEventsList" style="display:flex;flex-direction:column;gap:6px;"></div>
         </div>
       </div>
     </div>

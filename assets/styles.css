@@ -1375,6 +1375,37 @@ a {
   background: #f59e0b;
 }
 
+.qr-stage-box {
+  background: #ffffff;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 16px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.qr-stage-box img {
+  width: 228px;
+  height: 228px;
+  object-fit: contain;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+  padding: 8px;
+}
+
+.bridge-event-item {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--line);
+  font-size: 0.77rem;
+}
+
 /* ==================== SECCIÓN 2: CRM GANTT EN TIEMPO REAL ==================== */
 
 .gantt-header-card {

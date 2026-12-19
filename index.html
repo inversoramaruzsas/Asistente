@@ -28,9 +28,12 @@
       </div>
 
       <div class="topbar-actions">
+        <button id="btnSyncIndicator" class="ai-pill-mini" type="button" title="Estado de guardado y sincronización entre navegadores">
+          <span id="syncPillText">💾</span>
+        </button>
         <button id="btnOpenAiQuick" class="ai-pill-mini" type="button" title="Configurar IA / API Key / Cloudflare">
           <span class="ai-dot"></span>
-          <span id="aiPillText">Motor Maruz</span>
+          <span id="aiPillText">Activar IA</span>
         </button>
         <button id="btnOpenToolsMenu" class="icon-btn" type="button" aria-label="Menú de herramientas">⋮</button>
       </div>
@@ -452,14 +455,22 @@
 
         <hr style="border:0;border-top:1px solid var(--line);margin:2px 0;" />
 
+        <div id="cloudSyncStatusBox" class="status-box">
+          Verificando sincronización automática entre navegadores...
+        </div>
+
         <div class="field">
-          <label for="inputSyncRoomKey">Sincronización Nube Cloudflare KV (celular ↔ PC)</label>
+          <label for="inputSyncRoomKey">Clave de sincronización automática (celular ↔ PC · cifra tu API Key)</label>
           <div style="display:flex;gap:6px;">
-            <input id="inputSyncRoomKey" type="text" placeholder="Clave equipo (ej: maruz-jeancarlos)" style="flex:1;" />
+            <input id="inputSyncRoomKey" type="text" placeholder="maruz-jeancarlos-principal" style="flex:1;" />
             <button id="btnSyncPush" class="btn" type="button">☁️ Subir</button>
             <button id="btnSyncPull" class="btn" type="button">⬇️ Bajar</button>
           </div>
+          <span class="hint">Cuando Cloudflare KV esté activo, cada cambio y tu API Key cifrada se sincronizan solos en todos tus dispositivos.</span>
         </div>
+
+        <button id="btnCopyMagicLink" class="btn btn-dark" type="button">🔗 Copiar enlace privado con mi API Key (abrir en otro navegador)</button>
+        <span class="hint">Envíate este enlace a tu WhatsApp personal: al abrirlo en otro celular o navegador carga tu API Key y clave de nube automáticamente sin volver a pegarla.</span>
 
         <div style="display:flex;gap:8px;">
           <button id="btnExportBackup" class="btn" type="button" style="flex:1;">📤 Exportar JSON</button>
@@ -554,6 +565,7 @@
   <script src="assets/js/catalog.js"></script>
   <script src="assets/js/alerts.js"></script>
   <script src="assets/js/storage.js"></script>
+  <script src="assets/js/sync.js"></script>
   <script src="assets/js/importer.js"></script>
   <script src="assets/js/engine.js"></script>
   <script src="assets/js/app.js"></script>

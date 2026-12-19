@@ -74,6 +74,7 @@ window.MARUZ_STORAGE = (() => {
   function migrateState(state) {
     state.matrix = { ...window.MARUZ_DATA.DEFAULT_MATRIX, ...(state.matrix || {}) };
     state.soundEnabled = state.soundEnabled !== false;
+    state.deletedClientIds = Array.isArray(state.deletedClientIds) ? state.deletedClientIds : [];
     state.clients = (state.clients || []).map((c) => ({
       ...c,
       stage: migrateStage(c.stage),
@@ -312,12 +313,17 @@ window.MARUZ_STORAGE = (() => {
       customEndpoint: "",
       cloudflareWorkerUrl: "",
       enforceQuoteRule: true,
-      syncRoomKey: ""
+      syncRoomKey: "maruz-jeancarlos-principal"
     };
     try {
       const raw = localStorage.getItem(AI_LS_KEY);
       if (!raw) return defaults;
-      return { ...defaults, ...JSON.parse(raw) };
+      const parsed = JSON.parse(raw);
+      return {
+        ...defaults,
+        ...parsed,
+        syncRoomKey: parsed.syncRoomKey || defaults.syncRoomKey
+      };
     } catch {
       return defaults;
     }
@@ -363,6 +369,7 @@ window.MARUZ_STORAGE = (() => {
     formatPhoneDisplay,
     buildWhatsAppUrl,
     migrateStage,
+    migrateState,
     loadState,
     saveState,
     loadAiConfig,

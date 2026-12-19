@@ -9,6 +9,7 @@
   const DATA = window.MARUZ_DATA;
   const ALERTS = window.MARUZ_ALERTS;
   const STORAGE = window.MARUZ_STORAGE;
+  const SYNC = window.MARUZ_SYNC;
   const IMPORTER = window.MARUZ_IMPORTER;
   const ENGINE = window.MARUZ_ENGINE;
 
@@ -38,6 +39,9 @@
   let stagedNewLeadFiles = []; // Array de File
   let isGenerating = false;
   let toastTimer = null;
+  let autoPushTimer = null;
+  let isSyncingNow = false;
+  let lastCloudSyncAt = null;
 
   const bubbleTabState = {};
   const seenNotifIds = new Set();
@@ -108,8 +112,92 @@
     return DATA.STAGES.find((s) => s.id === stageId) || DATA.STAGES[0];
   }
 
+  function updateSyncIndicator(stateOverride = null) {
+    const btn = $("btnSyncIndicator");
+    const txt = $("syncPillText");
+    if (!btn || !txt) return;
+
+    if (stateOverride === "saving") {
+      txt.textContent = "☁️ Guardando...";
+      btn.classList.add("is-live");
+      btn.classList.remove("is-warn");
+      return;
+    }
+
+    if (cloudHealth.kv) {
+      txt.textContent = "☁️ Nube";
+      btn.classList.add("is-live");
+      btn.classList.remove("is-warn");
+    } else {
+      txt.textContent = "💾 Local";
+      btn.classList.remove("is-live");
+      btn.classList.add("is-warn");
+    }
+  }
+
+  function scheduleAutoCloudPush() {
+    if (!cloudHealth.kv || !appState) return;
+    clearTimeout(autoPushTimer);
+    updateSyncIndicator("saving");
+    autoPushTimer = setTimeout(async () => {
+      if (isSyncingNow) return;
+      isSyncingNow = true;
+      try {
+        await SYNC.pushToCloud({
+          workerBase: ENGINE.getWorkerApiBase(aiConfig),
+          state: appState,
+          aiConfig
+        });
+        lastCloudSyncAt = new Date().toISOString();
+      } catch {
+        // Silencioso en segundo plano; sigue seguro en IndexedDB local
+      } finally {
+        isSyncingNow = false;
+        updateSyncIndicator();
+      }
+    }, 1100);
+  }
+
+  async function autoPullCloud(silent = true) {
+    if (!cloudHealth.kv || !appState || isSyncingNow) return;
+    isSyncingNow = true;
+    try {
+      const { mergedState, restoredAi, hadRemote } = await SYNC.pullFromCloud({
+        workerBase: ENGINE.getWorkerApiBase(aiConfig),
+        localState: appState,
+        aiConfig
+      });
+      if (hadRemote) {
+        appState = STORAGE.migrateState(mergedState);
+        STORAGE.saveState(appState);
+        if (restoredAi) {
+          aiConfig = restoredAi;
+          STORAGE.saveAiConfig(aiConfig);
+        }
+        lastCloudSyncAt = new Date().toISOString();
+        renderAllMainViews();
+        if (openChatClientId) renderChatView();
+        if (!silent) showToast("☁️ Datos y configuración sincronizados desde la nube.");
+      } else {
+        // Primer arranque en la nube: sube estado inicial para que otros dispositivos lo vean
+        await SYNC.pushToCloud({
+          workerBase: ENGINE.getWorkerApiBase(aiConfig),
+          state: appState,
+          aiConfig
+        });
+        lastCloudSyncAt = new Date().toISOString();
+      }
+    } catch (err) {
+      if (!silent) showToast(`Sync nube: ${err.message}`);
+    } finally {
+      isSyncingNow = false;
+      updateSyncIndicator();
+    }
+  }
+
   function persist() {
     STORAGE.saveState(appState);
+    scheduleAutoCloudPush();
   }
 
   /* ==================== RELOJ Y CLOUDFLARE HEALTH ==================== */
@@ -124,6 +212,7 @@
     if (!workerBase && (window.location.hostname.endsWith("github.io") || window.location.protocol === "file:")) {
       cloudHealth = { ok: false, ai: false, kv: false };
       updateAiPill();
+      updateSyncIndicator();
       return;
     }
     try {
@@ -138,6 +227,10 @@
       cloudHealth = { ok: false, ai: false, kv: false };
     }
     updateAiPill();
+    updateSyncIndicator();
+    if (cloudHealth.kv) {
+      await autoPullCloud(true);
+    }
   }
 
   function getEffectiveEngineLabel() {
@@ -1250,7 +1343,7 @@
     $("aiCustomEndpoint").value = aiConfig.customEndpoint || "";
     $("aiCloudflareWorkerUrl").value = aiConfig.cloudflareWorkerUrl || "";
     $("chkEnforceQuoteRule").checked = aiConfig.enforceQuoteRule !== false;
-    $("inputSyncRoomKey").value = aiConfig.syncRoomKey || "";
+    $("inputSyncRoomKey").value = aiConfig.syncRoomKey || SYNC.DEFAULT_ROOM_KEY;
     $("customEndpointWrap").style.display = $("aiProviderSelect").value === "custom" ? "flex" : "none";
     $("aiTestResultBox").style.display = "none";
 
@@ -1260,10 +1353,21 @@
       box.innerHTML = `<strong>✅ IA Real en Cloudflare Workers activa</strong> · Llama 3.3 70B + Visión: <strong>${cloudHealth.ai ? "ON" : "OFF"}</strong> · KV Sync: <strong>${cloudHealth.kv ? "ON" : "Opcional"}</strong>.`;
     } else if (aiConfig.apiKey) {
       box.className = "status-box ok";
-      box.innerHTML = `<strong>✅ API Key cargada (${getEffectiveEngineLabel()})</strong> · Usa <strong>Probar IA Real</strong> abajo para verificar conexión en vivo.`;
+      box.innerHTML = `<strong>✅ API Key guardada (${getEffectiveEngineLabel()})</strong> · Se autoguarda al editar. Usa <strong>Probar IA Real</strong> para validar conexión.`;
     } else {
       box.className = "status-box";
-      box.innerHTML = `<strong>⚠️ Aún sin IA real conectada.</strong> Para que la IA lea tus historiales (.txt/.zip/.rar) y capturas de pantalla en profundidad, pega una API Key gratuita de <strong>Google Gemini</strong> o <strong>Groq</strong>, o pega la URL de tu <strong>Cloudflare Worker</strong>.`;
+      box.innerHTML = `<strong>⚠️ Aún sin IA real conectada.</strong> Pega una API Key gratuita de <strong>Google Gemini</strong> o <strong>Groq</strong>, o pega la URL de tu <strong>Cloudflare Worker</strong>.`;
+    }
+
+    const syncBox = $("cloudSyncStatusBox");
+    if (syncBox) {
+      if (cloudHealth.kv) {
+        syncBox.className = "status-box ok";
+        syncBox.innerHTML = `<strong>☁️ Sincronización automática ACTIVA (Cloudflare KV)</strong> · Tus clientes, chats, Gantt y API Key cifrada se guardan automáticamente en la nube entre todos tus navegadores y celulares.${lastCloudSyncAt ? ` Última sync: ${escapeHtml(formatWaListTime(lastCloudSyncAt))}.` : ""}`;
+      } else {
+        syncBox.className = "status-box";
+        syncBox.innerHTML = `<strong>💾 Guardado solo en este navegador.</strong> Por seguridad, los navegadores no comparten su memoria entre sí. Para ver tus chats y API Key automáticamente en otro navegador o celular: despliega en <strong>Cloudflare Workers con KV</strong> (o pega arriba la URL de tu Worker), o usa el <strong>enlace privado</strong> de abajo para llevar tu API Key en 1 toque.`;
+      }
     }
     openSheet("sheetAiConfig");
   }
@@ -1539,38 +1643,40 @@
   }
 
   async function syncCloud(dir) {
-    const room = $("inputSyncRoomKey").value.trim();
-    if (room.length < 6) {
-      showToast("Usa una clave de mínimo 6 caracteres.");
-      return;
-    }
-    const base = ENGINE.getWorkerApiBase(readAiFormConfig());
-    aiConfig.syncRoomKey = room;
+    const cfg = readAiFormConfig();
+    const room = SYNC.getRoomKey(cfg);
+    cfg.syncRoomKey = room;
+    aiConfig = cfg;
     STORAGE.saveAiConfig(aiConfig);
+    const workerBase = ENGINE.getWorkerApiBase(aiConfig);
 
     try {
       if (dir === "push") {
-        const resp = await fetch(`${base}/api/sync?room=${encodeURIComponent(room)}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ clients: appState.clients, matrix: appState.matrix })
-        });
-        const data = await resp.json();
-        if (!resp.ok || !data.ok) throw new Error(data.error || "Error subiendo a Cloudflare KV");
-        showToast("☁️ Sincronizado en Cloudflare KV.");
+        await SYNC.pushToCloud({ workerBase, state: appState, aiConfig });
+        lastCloudSyncAt = new Date().toISOString();
+        updateSyncIndicator();
+        showToast("☁️ Clientes, chats y API Key cifrada subidos a Cloudflare KV.");
       } else {
-        const resp = await fetch(`${base}/api/sync?room=${encodeURIComponent(room)}`);
-        const data = await resp.json();
-        if (!resp.ok || !data.ok) throw new Error(data.error || "Error descargando de KV");
-        if (!data.data) {
-          showToast("Sin datos guardados para esa clave.");
+        const { mergedState, restoredAi, hadRemote } = await SYNC.pullFromCloud({
+          workerBase,
+          localState: appState,
+          aiConfig
+        });
+        if (!hadRemote) {
+          showToast("Aún no hay respaldo guardado en esa clave.");
           return;
         }
-        appState.clients = data.data.clients || [];
-        if (data.data.matrix) appState.matrix = { ...DATA.DEFAULT_MATRIX, ...data.data.matrix };
-        persist();
+        appState = STORAGE.migrateState(mergedState);
+        STORAGE.saveState(appState);
+        if (restoredAi) {
+          aiConfig = restoredAi;
+          STORAGE.saveAiConfig(aiConfig);
+        }
+        lastCloudSyncAt = new Date().toISOString();
         renderAllMainViews();
-        showToast("⬇️ Datos descargados desde Cloudflare KV.");
+        if (openChatClientId) renderChatView();
+        openAiSheet();
+        showToast("⬇️ Memoria y configuración descargadas desde Cloudflare KV.");
       }
     } catch (err) {
       showToast(err.message);
@@ -1585,6 +1691,7 @@
     });
 
     $("btnFabAdd").addEventListener("click", openAddOrFindSheet);
+    $("btnSyncIndicator").addEventListener("click", openAiSheet);
     $("btnOpenAiQuick").addEventListener("click", openAiSheet);
     $("aiOfflineBanner").addEventListener("click", openAiSheet);
     $("btnOpenToolsMenu").addEventListener("click", () => openSheet("sheetToolsMenu"));
@@ -1717,6 +1824,7 @@
         }
 
         stagedNewLeadFiles = [];
+        appState.deletedClientIds = (appState.deletedClientIds || []).filter((id) => id !== newClient.id);
         appState.clients.unshift(newClient);
         persist();
         renderAllMainViews();
@@ -1784,6 +1892,7 @@
       if (!client) return;
       if (!confirm(`¿Eliminar el chat ${STORAGE.formatPhoneDisplay(client.phone)} y toda su memoria?`)) return;
       appState.clients = appState.clients.filter((c) => c.id !== client.id);
+      appState.deletedClientIds = Array.from(new Set([...(appState.deletedClientIds || []), client.id])).slice(-200);
       if (openChatClientId === client.id) closeClientChat();
       persist();
       closeSheet("sheetLongPress");
@@ -2028,12 +2137,26 @@
       if (e.target === $("lightboxWrap")) $("lightboxWrap").classList.remove("open");
     });
 
-    // Configuración IA + Prueba en vivo + Cloudflare KV + JSON
+    // Configuración IA + Autoguardado instantáneo + Prueba en vivo + Enlace Mágico + Cloudflare KV
+    const autoSaveAiFields = () => {
+      aiConfig = readAiFormConfig();
+      STORAGE.saveAiConfig(aiConfig);
+      updateAiPill();
+      scheduleAutoCloudPush();
+    };
+
     $("aiProviderSelect").addEventListener("change", (e) => {
       const p = e.target.value;
       if (MODEL_DEFAULTS[p]) $("aiModelInput").value = MODEL_DEFAULTS[p];
       $("customEndpointWrap").style.display = p === "custom" ? "flex" : "none";
+      autoSaveAiFields();
     });
+
+    ["aiApiKeyInput", "aiModelInput", "aiCustomEndpoint", "aiCloudflareWorkerUrl", "inputSyncRoomKey"].forEach((id) => {
+      $(id).addEventListener("change", autoSaveAiFields);
+      $(id).addEventListener("input", autoSaveAiFields);
+    });
+    $("chkEnforceQuoteRule").addEventListener("change", autoSaveAiFields);
 
     $("btnToggleKeyVis").addEventListener("click", () => {
       const inp = $("aiApiKeyInput");
@@ -2046,6 +2169,9 @@
       const box = $("aiTestResultBox");
       const btn = $("btnTestAiConn");
       const testCfg = readAiFormConfig();
+      aiConfig = testCfg;
+      STORAGE.saveAiConfig(aiConfig);
+      updateAiPill();
       box.style.display = "block";
       box.className = "status-box";
       box.textContent = "⏳ Probando conexión real con el motor de IA...";
@@ -2055,7 +2181,8 @@
       btn.disabled = false;
       if (res.ok) {
         box.className = "status-box ok";
-        box.innerHTML = `<strong>✅ IA Real verificada:</strong> ${escapeHtml(res.model)} respondió en <strong>${res.latencyMs} ms</strong>. Recuerda tocar "Guardar IA".`;
+        box.innerHTML = `<strong>✅ IA Real verificada y guardada:</strong> ${escapeHtml(res.model)} respondió en <strong>${res.latencyMs} ms</strong>.`;
+        scheduleAutoCloudPush();
       } else {
         box.className = "status-box";
         box.style.borderColor = "#dc2626";
@@ -2067,13 +2194,32 @@
       aiConfig = readAiFormConfig();
       STORAGE.saveAiConfig(aiConfig);
       await probeCloudflareHealth();
+      if (cloudHealth.kv) scheduleAutoCloudPush();
       updateAiPill();
+      updateSyncIndicator();
       closeSheet("sheetAiConfig");
       showToast(
         ENGINE.hasRealAiConfigured(aiConfig, cloudHealth.ai)
           ? `🧠 IA Real guardada (${getEffectiveEngineLabel()}).`
-          : "Configuración guardada (sin IA real aún)."
+          : "Configuración guardada en este navegador."
       );
+    });
+
+    $("btnCopyMagicLink").addEventListener("click", async () => {
+      aiConfig = readAiFormConfig();
+      STORAGE.saveAiConfig(aiConfig);
+      const magicUrl = SYNC.buildMagicSetupUrl(aiConfig, true);
+      try {
+        await navigator.clipboard.writeText(magicUrl);
+      } catch {
+        const ta = document.createElement("textarea");
+        ta.value = magicUrl;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      showToast("🔗 Enlace privado copiado. Ábrelo en tu otro navegador/celular para cargar tu API Key.");
     });
 
     $("btnSyncPush").addEventListener("click", () => syncCloud("push"));
@@ -2098,7 +2244,7 @@
         try {
           const parsed = JSON.parse(reader.result);
           if (!parsed || !Array.isArray(parsed.clients)) throw new Error("Archivo inválido.");
-          appState = parsed;
+          appState = STORAGE.migrateState(parsed);
           persist();
           renderAllMainViews();
           showToast(`Importados ${appState.clients.length} clientes.`);
@@ -2149,17 +2295,38 @@
   /* ==================== INIT ==================== */
 
   async function init() {
+    // 1) Si se abrió mediante enlace privado (#setup=...), guarda API Key y configuración al instante
+    const importedFromMagic = SYNC.consumeMagicSetupFromUrl(aiConfig);
+    if (importedFromMagic) {
+      aiConfig = importedFromMagic;
+      STORAGE.saveAiConfig(aiConfig);
+    }
+
     appState = await STORAGE.loadState();
     bindEvents();
     bindAndroidGestures();
     updateTopbarClock();
     renderAllMainViews();
-    probeCloudflareHealth();
+    updateSyncIndicator();
+    await probeCloudflareHealth();
+
+    if (importedFromMagic) {
+      showToast("✅ API Key y configuración cargadas automáticamente en este navegador.");
+    }
+
+    // Sincronización automática al volver a la pestaña/app y cada 35s si Cloudflare KV está activo
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        updateTopbarClock();
+        if (cloudHealth.kv) autoPullCloud(true);
+      }
+    });
 
     setInterval(() => {
       updateTopbarClock();
       renderAllMainViews();
-    }, 45000);
+      if (cloudHealth.kv) autoPullCloud(true);
+    }, 35000);
   }
 
   document.addEventListener("DOMContentLoaded", init);

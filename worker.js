@@ -1,11 +1,10 @@
 /**
  * Cloudflare Worker · Asistente Maruz S.A.S.
  * - Sirve los archivos estáticos de la app (env.ASSETS)
- * - Expone /api/health con CORS (permite conectarlo también desde GitHub Pages)
- * - Expone /api/ai usando Cloudflare Workers AI:
- *     * Si hay capturas de pantalla (images[]), las lee primero con Llama 3.2 Vision
- *     * Analiza todo el historial + transcripciones con Llama 3.3 70B Instruct
- * - Expone /api/sync para sincronizar memoria de clientes entre celular y PC si MARUZ_KV está enlazado
+ * - /api/health: estado de IA (Gemini Secret o Workers AI) y sincronización KV
+ * - /api/ai: inferencia real con Gemini Secret (si existe) o Cloudflare Workers AI (Llama 3.3 70B + Llama 3.2 Vision)
+ * - /api/sync: sincronización automática multi-navegador / multi-dispositivo (clientes, mensajes, eliminados, matriz y API Key cifrada AES-GCM)
+ * - /api/whatsapp-webhook: receptor OFICIAL de Meta WhatsApp Business Cloud API (solo lectura, cero riesgo de bloqueo, opcional si configuras WA_VERIFY_TOKEN)
  */
 
 const CORS_HEADERS = {
@@ -58,6 +57,37 @@ function dataUrlToByteArray(dataUrl) {
   return arr;
 }
 
+async function callServerGemini(apiKey, systemPrompt, turns, images) {
+  const model = "gemini-2.5-flash";
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const contents = turns.map((t, idx) => {
+    const parts = [{ text: String(t.content || "").slice(0, 6000) }];
+    if (idx === turns.length - 1 && images?.length) {
+      for (const imgUrl of images.slice(-4)) {
+        const match = String(imgUrl).match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+        if (match) parts.push({ inlineData: { mimeType: match[1], data: match[2] } });
+      }
+    }
+    return { role: t.role === "assistant" ? "model" : "user", parts };
+  });
+
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents,
+      generationConfig: { temperature: 0.7, responseMimeType: "application/json" }
+    })
+  });
+  if (!resp.ok) throw new Error(`Gemini Server (${resp.status}): ${(await resp.text()).slice(0, 180)}`);
+  const data = await resp.json();
+  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+  const parsed = extractJsonBlock(rawText);
+  if (!parsed) throw new Error("Gemini no devolvió JSON válido.");
+  return { parsed, model: `Gemini Server (${model})`, visionUsed: Boolean(images?.length) };
+}
+
 async function transcribeScreenshotsWithVision(env, images) {
   const notes = [];
   const slice = (images || []).slice(-3);
@@ -75,14 +105,18 @@ async function transcribeScreenshotsWithVision(env, images) {
         typeof visionOut === "string"
           ? visionOut
           : visionOut?.description || visionOut?.response || "";
-      if (text.trim()) {
-        notes.push(`[Lectura visual captura #${i + 1}]: ${text.trim()}`);
-      }
+      if (text.trim()) notes.push(`[Lectura visual captura #${i + 1}]: ${text.trim()}`);
     } catch {
-      // Si el modelo de visión no está disponible en la cuenta, sigue con el texto
+      // Sigue sin bloquear
     }
   }
   return notes.join("\n\n");
+}
+
+function normalizePhoneCo(raw) {
+  const d = String(raw || "").replace(/\D/g, "");
+  if (d.length === 12 && d.startsWith("57")) return d.slice(2);
+  return d;
 }
 
 export default {
@@ -95,22 +129,24 @@ export default {
 
     // 1) Estado de capacidades del Worker
     if (url.pathname === "/api/health" && request.method === "GET") {
+      const hasAi = Boolean(env.GEMINI_API_KEY || env.AI);
       return jsonResponse({
         ok: true,
         platform: "cloudflare-workers",
-        ai: Boolean(env.AI),
-        vision: Boolean(env.AI),
+        ai: hasAi,
+        vision: hasAi,
         kv: Boolean(env.MARUZ_KV),
-        model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        whatsappWebhook: Boolean(env.WA_VERIFY_TOKEN && env.MARUZ_KV),
+        model: env.GEMINI_API_KEY ? "gemini-2.5-flash (Cloudflare Secret)" : "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
         timestamp: new Date().toISOString()
       });
     }
 
-    // 2) Inferencia real con Cloudflare Workers AI (+ Visión para capturas)
+    // 2) Inferencia real (Gemini Secret en servidor o Cloudflare Workers AI + Visión)
     if (url.pathname === "/api/ai" && request.method === "POST") {
-      if (!env.AI) {
+      if (!env.GEMINI_API_KEY && !env.AI) {
         return jsonResponse(
-          { error: "Binding de Cloudflare Workers AI (env.AI) no configurado en este despliegue." },
+          { error: "Ni env.AI ni env.GEMINI_API_KEY están configurados en este Worker." },
           503
         );
       }
@@ -118,8 +154,10 @@ export default {
       try {
         const body = await request.json();
 
-        // Modo prueba rápida de conexión
         if (body.ping) {
+          if (env.GEMINI_API_KEY) {
+            return jsonResponse({ ok: true, model: "Gemini 2.5 Flash (Servidor Cloudflare)", pong: "OK" });
+          }
           const pingOut = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
             messages: [{ role: "user", content: "Responde solo: OK" }],
             max_tokens: 10
@@ -134,6 +172,11 @@ export default {
         const systemPrompt = String(body.systemPrompt || "").slice(0, 28000);
         const turns = Array.isArray(body.turns) ? body.turns.slice(-36) : [];
         const images = Array.isArray(body.images) ? body.images : [];
+
+        if (env.GEMINI_API_KEY) {
+          const out = await callServerGemini(env.GEMINI_API_KEY, systemPrompt, turns, images);
+          return jsonResponse({ ok: true, ...out });
+        }
 
         let visionTranscript = "";
         if (images.length > 0) {
@@ -153,11 +196,7 @@ export default {
           last.content += `\n\n[CONTENIDO EXTRAÍDO DE CAPTURAS DE PANTALLA POR IA DE VISIÓN]:\n${visionTranscript}`;
         }
 
-        const models = [
-          "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-          "@cf/meta/llama-3.1-8b-instruct"
-        ];
-
+        const models = ["@cf/meta/llama-3.3-70b-instruct-fp8-fast", "@cf/meta/llama-3.1-8b-instruct"];
         let aiOutput = null;
         let usedModel = models[0];
         let lastError = null;
@@ -165,11 +204,7 @@ export default {
         for (const model of models) {
           try {
             usedModel = model;
-            aiOutput = await env.AI.run(model, {
-              messages,
-              temperature: 0.65,
-              max_tokens: 2100
-            });
+            aiOutput = await env.AI.run(model, { messages, temperature: 0.65, max_tokens: 2100 });
             if (aiOutput) break;
           } catch (err) {
             lastError = err;
@@ -188,7 +223,6 @@ export default {
             ? aiOutput
             : aiOutput.response || aiOutput?.choices?.[0]?.message?.content || "";
         const parsed = extractJsonBlock(rawText);
-
         if (!parsed) {
           return jsonResponse({ error: "Workers AI no devolvió JSON estructurado.", rawText }, 502);
         }
@@ -199,14 +233,14 @@ export default {
       }
     }
 
-    // 3) Sincronización opcional de clientes y memoria con Cloudflare KV
+    // 3) Sincronización automática de clientes, historial, eliminados y API Key cifrada en Cloudflare KV
     if (url.pathname === "/api/sync") {
       if (!env.MARUZ_KV) {
         return jsonResponse(
           {
             ok: false,
             kvConfigured: false,
-            error: "Cloudflare KV (MARUZ_KV) no está activado aún. Tus datos siguen seguros localmente y puedes exportar/importar JSON."
+            error: "Cloudflare KV (MARUZ_KV) aún no está vinculado en wrangler.jsonc."
           },
           501
         );
@@ -215,7 +249,7 @@ export default {
       const roomKey = sanitizeRoomKey(url.searchParams.get("room"));
       if (!roomKey) {
         return jsonResponse(
-          { ok: false, error: "Clave de sincronización inválida (usa mínimo 6 caracteres alfanuméricos)." },
+          { ok: false, error: "Clave de sincronización inválida (mínimo 6 caracteres alfanuméricos)." },
           400
         );
       }
@@ -231,9 +265,12 @@ export default {
         try {
           const payload = await request.json();
           const record = {
-            updatedAt: new Date().toISOString(),
+            updatedAt: payload.updatedAt || new Date().toISOString(),
+            soundEnabled: payload.soundEnabled !== false,
+            deletedClientIds: Array.isArray(payload.deletedClientIds) ? payload.deletedClientIds.slice(-200) : [],
             clients: Array.isArray(payload.clients) ? payload.clients : [],
-            matrix: payload.matrix || null
+            matrix: payload.matrix || null,
+            encryptedAiConfig: payload.encryptedAiConfig || null
           };
           await env.MARUZ_KV.put(kvKey, JSON.stringify(record));
           return jsonResponse({ ok: true, kvConfigured: true, updatedAt: record.updatedAt });
@@ -245,7 +282,98 @@ export default {
       return jsonResponse({ error: "Método no permitido" }, 405);
     }
 
-    // 4) Archivos estáticos del frontend
+    // 4) Webhook OFICIAL opcional de Meta WhatsApp Business Cloud API (solo lectura, cero envío automático)
+    if (url.pathname === "/api/whatsapp-webhook") {
+      if (request.method === "GET") {
+        const mode = url.searchParams.get("hub.mode");
+        const token = url.searchParams.get("hub.verify_token");
+        const challenge = url.searchParams.get("hub.challenge");
+        if (mode === "subscribe" && env.WA_VERIFY_TOKEN && token === env.WA_VERIFY_TOKEN) {
+          return new Response(challenge || "", { status: 200 });
+        }
+        return new Response("Forbidden", { status: 403 });
+      }
+
+      if (request.method === "POST") {
+        if (!env.MARUZ_KV || !env.WA_VERIFY_TOKEN) {
+          return jsonResponse({ ok: false, info: "Webhook oficial no configurado." }, 501);
+        }
+        try {
+          const body = await request.json();
+          const room = sanitizeRoomKey(env.WA_SYNC_ROOM || "maruz-jeancarlos-principal");
+          const kvKey = `maruz_sync:${room}`;
+          const existing = (await env.MARUZ_KV.get(kvKey, "json")) || {
+            updatedAt: new Date().toISOString(),
+            soundEnabled: true,
+            deletedClientIds: [],
+            clients: [],
+            matrix: null
+          };
+
+          const entries = body?.entry || [];
+          let added = 0;
+          for (const entry of entries) {
+            for (const change of entry?.changes || []) {
+              const val = change?.value || {};
+              const contacts = val.contacts || [];
+              const contactName = contacts[0]?.profile?.name || "";
+              for (const msg of val.messages || []) {
+                const phoneId = normalizePhoneCo(msg.from);
+                const text = msg?.text?.body || `[Mensaje ${msg.type || "multimedia"} recibido en WhatsApp]`;
+                if (!phoneId) continue;
+
+                const nowIso = new Date().toISOString();
+                let client = existing.clients.find((c) => c.id === phoneId);
+                if (!client) {
+                  client = {
+                    id: phoneId,
+                    phone: phoneId,
+                    name: contactName,
+                    projectId: "shalom",
+                    stage: "contacto",
+                    transport: "por_definir",
+                    appointmentDate: "",
+                    appointmentSlot: "",
+                    budgetNote: "",
+                    notes: "Ingresado en tiempo real vía Webhook Oficial WhatsApp Business.",
+                    createdAt: nowIso,
+                    scheduledAt: null,
+                    visitedAt: null,
+                    updatedAt: nowIso,
+                    alertSnoozedUntil: null,
+                    messages: []
+                  };
+                  existing.clients.unshift(client);
+                }
+
+                const msgId = `wa_${msg.id || Date.now()}`;
+                if (!client.messages.some((m) => m.id === msgId)) {
+                  client.messages.push({
+                    id: msgId,
+                    role: "client",
+                    text,
+                    createdAt: nowIso
+                  });
+                  client.updatedAt = nowIso;
+                  client.alertSnoozedUntil = null;
+                  added++;
+                }
+              }
+            }
+          }
+
+          if (added > 0) {
+            existing.updatedAt = new Date().toISOString();
+            await env.MARUZ_KV.put(kvKey, JSON.stringify(existing));
+          }
+          return jsonResponse({ ok: true, mirrored: added });
+        } catch (err) {
+          return jsonResponse({ ok: false, error: err.message }, 400);
+        }
+      }
+    }
+
+    // 5) Archivos estáticos del frontend
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
     }

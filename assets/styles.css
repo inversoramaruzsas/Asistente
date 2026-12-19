@@ -217,6 +217,24 @@ a {
   background: var(--wa-green);
 }
 
+@media (max-width: 420px) {
+  .wa-topbar {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .topbar-title-group h1 {
+    font-size: 1.02rem;
+  }
+  .ai-pill-mini {
+    padding: 4px 7px;
+    font-size: 0.68rem;
+  }
+  .icon-btn {
+    width: 32px;
+    height: 32px;
+  }
+}
+
 /* ==================== SEARCH BAR DESPLEGABLE (CHATS) ==================== */
 
 .wa-search-strip {

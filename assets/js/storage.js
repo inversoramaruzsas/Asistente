@@ -310,6 +310,7 @@ window.MARUZ_STORAGE = (() => {
       apiKey: "",
       model: "gemini-2.5-flash",
       customEndpoint: "",
+      cloudflareWorkerUrl: "",
       enforceQuoteRule: true,
       syncRoomKey: ""
     };

@@ -1,14 +1,23 @@
 /**
  * Cloudflare Worker · Asistente Maruz S.A.S.
  * - Sirve los archivos estáticos de la app (env.ASSETS)
- * - Expone /api/health para autodetección de capacidades en la nube
- * - Expone /api/ai usando Cloudflare Workers AI de forma nativa (sin API key externa)
+ * - Expone /api/health con CORS (permite conectarlo también desde GitHub Pages)
+ * - Expone /api/ai usando Cloudflare Workers AI:
+ *     * Si hay capturas de pantalla (images[]), las lee primero con Llama 3.2 Vision
+ *     * Analiza todo el historial + transcripciones con Llama 3.3 70B Instruct
  * - Expone /api/sync para sincronizar memoria de clientes entre celular y PC si MARUZ_KV está enlazado
  */
 
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization"
+};
+
 const JSON_HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
-  "Cache-Control": "no-store"
+  "Cache-Control": "no-store",
+  ...CORS_HEADERS
 };
 
 function jsonResponse(payload, status = 200) {
@@ -40,9 +49,49 @@ function extractJsonBlock(rawText) {
   }
 }
 
+function dataUrlToByteArray(dataUrl) {
+  const match = String(dataUrl || "").match(/^data:image\/[a-zA-Z0-9.+-]+;base64,(.+)$/);
+  if (!match) return null;
+  const bin = atob(match[1]);
+  const arr = new Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return arr;
+}
+
+async function transcribeScreenshotsWithVision(env, images) {
+  const notes = [];
+  const slice = (images || []).slice(-3);
+  for (let i = 0; i < slice.length; i++) {
+    try {
+      const bytes = dataUrlToByteArray(slice[i]);
+      if (!bytes) continue;
+      const visionOut = await env.AI.run("@cf/meta/llama-3.2-11b-vision-instruct", {
+        image: bytes,
+        prompt:
+          "Transcribe con exactitud esta captura de chat de WhatsApp de un cliente inmobiliario en español. Indica qué dijo el cliente (izquierda) y qué dijo el asesor (derecha), precios, fechas, objeciones y proyecto mencionado.",
+        max_tokens: 450
+      });
+      const text =
+        typeof visionOut === "string"
+          ? visionOut
+          : visionOut?.description || visionOut?.response || "";
+      if (text.trim()) {
+        notes.push(`[Lectura visual captura #${i + 1}]: ${text.trim()}`);
+      }
+    } catch {
+      // Si el modelo de visión no está disponible en la cuenta, sigue con el texto
+    }
+  }
+  return notes.join("\n\n");
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+
+    if (request.method === "OPTIONS" && url.pathname.startsWith("/api/")) {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
 
     // 1) Estado de capacidades del Worker
     if (url.pathname === "/api/health" && request.method === "GET") {
@@ -50,12 +99,14 @@ export default {
         ok: true,
         platform: "cloudflare-workers",
         ai: Boolean(env.AI),
+        vision: Boolean(env.AI),
         kv: Boolean(env.MARUZ_KV),
+        model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
         timestamp: new Date().toISOString()
       });
     }
 
-    // 2) Inferencia nativa con Cloudflare Workers AI
+    // 2) Inferencia real con Cloudflare Workers AI (+ Visión para capturas)
     if (url.pathname === "/api/ai" && request.method === "POST") {
       if (!env.AI) {
         return jsonResponse(
@@ -66,8 +117,29 @@ export default {
 
       try {
         const body = await request.json();
-        const systemPrompt = String(body.systemPrompt || "").slice(0, 24000);
-        const turns = Array.isArray(body.turns) ? body.turns.slice(-14) : [];
+
+        // Modo prueba rápida de conexión
+        if (body.ping) {
+          const pingOut = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
+            messages: [{ role: "user", content: "Responde solo: OK" }],
+            max_tokens: 10
+          });
+          return jsonResponse({
+            ok: true,
+            model: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+            pong: typeof pingOut === "string" ? pingOut : pingOut?.response || "OK"
+          });
+        }
+
+        const systemPrompt = String(body.systemPrompt || "").slice(0, 28000);
+        const turns = Array.isArray(body.turns) ? body.turns.slice(-36) : [];
+        const images = Array.isArray(body.images) ? body.images : [];
+
+        let visionTranscript = "";
+        if (images.length > 0) {
+          visionTranscript = await transcribeScreenshotsWithVision(env, images);
+        }
+
         const messages = [
           { role: "system", content: systemPrompt },
           ...turns.map((t) => ({
@@ -75,6 +147,11 @@ export default {
             content: String(t.content || "").slice(0, 6000)
           }))
         ];
+
+        if (visionTranscript && messages.length > 1) {
+          const last = messages[messages.length - 1];
+          last.content += `\n\n[CONTENIDO EXTRAÍDO DE CAPTURAS DE PANTALLA POR IA DE VISIÓN]:\n${visionTranscript}`;
+        }
 
         const models = [
           "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
@@ -91,7 +168,7 @@ export default {
             aiOutput = await env.AI.run(model, {
               messages,
               temperature: 0.65,
-              max_tokens: 1800
+              max_tokens: 2100
             });
             if (aiOutput) break;
           } catch (err) {
@@ -116,7 +193,7 @@ export default {
           return jsonResponse({ error: "Workers AI no devolvió JSON estructurado.", rawText }, 502);
         }
 
-        return jsonResponse({ ok: true, model: usedModel, parsed });
+        return jsonResponse({ ok: true, model: usedModel, visionUsed: Boolean(visionTranscript), parsed });
       } catch (err) {
         return jsonResponse({ error: err.message || "Error procesando /api/ai" }, 500);
       }
@@ -172,6 +249,6 @@ export default {
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
     }
-    return new Response("Asistente Maruz Worker activo", { status: 200 });
+    return new Response("Asistente Maruz Worker activo", { status: 200, headers: CORS_HEADERS });
   }
 };

@@ -883,7 +883,7 @@ En cualquier párrafo o bloque de texto dentro del mensaje que supere las 20 pal
   }
 
   function detectProjectFromText(text, fallbackId = "shalom") {
-    if (!text) return getProjectById(fallbackId);
+    if (!text) return fallbackId ? getProjectById(fallbackId) : null;
     const norm = text
       .toLowerCase()
       .normalize("NFD")
@@ -897,7 +897,7 @@ En cualquier párrafo o bloque de texto dentro del mensaje que supere las 20 pal
         return proj;
       }
     }
-    return getProjectById(fallbackId);
+    return fallbackId ? getProjectById(fallbackId) : null;
   }
 
   return {

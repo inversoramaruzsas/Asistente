@@ -158,9 +158,19 @@
 
       <div id="chatContextStrip" class="chat-context-strip"></div>
 
+      <div id="aiOfflineBanner" class="ai-offline-banner" style="display:none;" role="button" tabindex="0">
+        <span>⚠️ Sin IA real conectada (usando plantillas rápidas). Activa Gemini gratis o Cloudflare AI para análisis profundo y lectura de capturas.</span>
+        <span>Activar IA</span>
+      </div>
+
       <div id="chatMessages" class="chat-messages"></div>
 
       <footer class="chat-composer">
+        <div class="composer-mode-bar" role="tablist" aria-label="Modo de envío">
+          <button class="cmode-pill active" data-cmode="reply" type="button">🤖 Analizar y responder</button>
+          <button class="cmode-pill ctx-mode" data-cmode="context" type="button">📥 Cargar contexto (sin responder)</button>
+        </div>
+
         <div class="chat-quick-strip">
           <button class="q-chip" data-qtext="Pregunta precios y facilidades de Shalom" type="button">💰 Precio Shalom</button>
           <button class="q-chip" data-qtext="Pide ubicación exacta y distancia desde Yopal" type="button">📍 Ubicación</button>
@@ -173,21 +183,22 @@
         <div id="stagedImgStrip" class="staged-img-strip" style="display:none;">
           <img id="stagedImgPreview" alt="Captura adjunta" />
           <div style="flex:1;min-width:0;">
-            <strong style="font-size:0.78rem;">Captura lista para analizar</strong>
-            <div class="hint">Puedes escribir una nota o enviar directo.</div>
+            <strong id="stagedImgTitle" style="font-size:0.78rem;">Captura lista</strong>
+            <div class="hint">Toca ➤ para responder o "Solo guardar" para sumar al historial.</div>
           </div>
-          <button id="btnRemoveImg" class="btn" type="button" style="padding:5px 9px;font-size:0.74rem;">✕</button>
+          <button id="btnSaveImgOnly" class="btn" type="button" style="padding:5px 8px;font-size:0.72rem;">Solo guardar</button>
+          <button id="btnRemoveImg" class="btn" type="button" style="padding:5px 8px;font-size:0.72rem;">✕</button>
         </div>
 
         <div class="composer-row">
           <div class="composer-pill">
-            <label class="attach-btn" for="inputChatScreenshot" title="Subir captura de pantalla de WhatsApp">
+            <label class="attach-btn" for="inputChatScreenshot" title="Subir capturas, .txt, .zip o .rar">
               📎
-              <input id="inputChatScreenshot" type="file" accept="image/*" style="display:none;" />
+              <input id="inputChatScreenshot" type="file" multiple accept="image/*,.txt,.zip,.rar,.md,.csv" style="display:none;" />
             </label>
             <textarea id="inputChatComposer" rows="1" placeholder="Escribe o pega captura..."></textarea>
           </div>
-          <button id="btnChatSend" class="send-fab" type="button" aria-label="Analizar y generar respuesta">➤</button>
+          <button id="btnChatSend" class="send-fab" type="button" aria-label="Enviar">➤</button>
         </div>
       </footer>
     </section>
@@ -221,9 +232,20 @@
               <input id="inputNewClientName" type="text" placeholder="Ej: Sra. Laura" />
             </div>
           </div>
+
           <div class="field">
-            <label for="inputNewClientMsg">Primer mensaje o encaje (opcional)</label>
-            <textarea id="inputNewClientMsg" rows="2" placeholder="Pega lo primero que dijo el cliente para responderle de inmediato..."></textarea>
+            <label>Cargar historial / contexto previo (NO responde automáticamente)</label>
+            <label class="file-drop-btn" for="inputNewLeadFiles">
+              <span>📂 Subir capturas, .txt, .zip o .rar</span>
+              <span class="hint">Procesa exportaciones de WhatsApp y construye el historial del cliente</span>
+              <input id="inputNewLeadFiles" type="file" multiple accept="image/*,.txt,.zip,.rar,.md,.csv" style="display:none;" />
+            </label>
+            <div id="stagedLeadFilesList" class="staged-files-list"></div>
+          </div>
+
+          <div class="field">
+            <label for="inputNewClientMsg">O pega texto / contexto del cliente (solo memoria, sin responder aún)</label>
+            <textarea id="inputNewClientMsg" rows="2" placeholder="Pega el historial o notas previas con este cliente..."></textarea>
           </div>
         </div>
 
@@ -410,12 +432,23 @@
           </div>
         </div>
 
+        <div class="field">
+          <label for="aiCloudflareWorkerUrl">URL de Cloudflare Worker (opcional para usar Workers AI desde GitHub Pages)</label>
+          <input id="aiCloudflareWorkerUrl" type="url" placeholder="https://asistente-maruz.tu-usuario.workers.dev" />
+          <span class="hint">Si desplegaste en Cloudflare Workers, pega aquí su URL y tendrás IA Llama 3.3 + Visión sin API Key.</span>
+        </div>
+
         <label style="display:flex;align-items:center;gap:8px;font-size:0.8rem;font-weight:600;cursor:pointer;">
           <input id="chkEnforceQuoteRule" type="checkbox" checked />
           <span>Aplicar formato <code>&gt; </code> automático a párrafos de más de 20 palabras</span>
         </label>
 
-        <button id="btnSaveAiConfig" class="btn btn-primary" type="button">Guardar configuración IA</button>
+        <div style="display:flex;gap:8px;">
+          <button id="btnTestAiConn" class="btn" type="button" style="flex:1;">🧪 Probar IA Real</button>
+          <button id="btnSaveAiConfig" class="btn btn-primary" type="button" style="flex:1;">Guardar IA</button>
+        </div>
+
+        <div id="aiTestResultBox" class="status-box" style="display:none;"></div>
 
         <hr style="border:0;border-top:1px solid var(--line);margin:2px 0;" />
 
@@ -521,6 +554,7 @@
   <script src="assets/js/catalog.js"></script>
   <script src="assets/js/alerts.js"></script>
   <script src="assets/js/storage.js"></script>
+  <script src="assets/js/importer.js"></script>
   <script src="assets/js/engine.js"></script>
   <script src="assets/js/app.js"></script>
 </body>

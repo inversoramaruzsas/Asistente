@@ -1,16 +1,15 @@
 /* Controlador Móvil Estilo WhatsApp · Asistente Maruz S.A.S.
- * - Lista de chats nombrada por número de celular, urgentes (naranja->rojo) arriba y resto por última actividad
- * - Botón (+) buscador + creador de celular (si existe abre chat, si no lo crea)
- * - Chat a pantalla completa con gestos Android (swipe back + botón atrás History API)
- * - Menú al mantener oprimido (long-press) para cambiar etapa, agendar cita o eliminar
- * - CRM Gantt en tiempo real + control de velocidad cita->visita + prontos de cierre
- * - Notificaciones interactivas conversacionales con campanita, puntito rojo y sonido Web Audio
+ * - Carga de contexto en nuevo lead o chat (capturas, .txt, .zip, .rar) sin respuesta automática
+ * - IA Real transparente (Gemini/OpenAI/Groq/OpenRouter/Cloudflare Workers AI + Visión) con prueba en vivo
+ * - Lista de chats nombrada por número celular, urgentes (naranja->rojo) arriba y resto por último mensaje
+ * - Botón (+) buscador + creador, long-press etapa/eliminar, CRM Gantt en tiempo real y notificaciones con sonido
  */
 
 (() => {
   const DATA = window.MARUZ_DATA;
   const ALERTS = window.MARUZ_ALERTS;
   const STORAGE = window.MARUZ_STORAGE;
+  const IMPORTER = window.MARUZ_IMPORTER;
   const ENGINE = window.MARUZ_ENGINE;
 
   const TAB_ORDER = ["chats", "gantt", "notifs"];
@@ -21,7 +20,7 @@
     openrouter: "google/gemini-2.5-flash",
     custom: "gpt-4o-mini",
     cloudflare: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-    native: "motor-maruz-nativo"
+    native: "plantilla-local"
   };
 
   let appState = null;
@@ -34,13 +33,13 @@
   let chatFilter = "all";
   let chatSearch = "";
   let ganttFilter = "all";
-  let stagedImageDataUrl = null;
+  let chatSendMode = "reply"; // "reply" | "context"
+  let stagedChatImages = []; // Array de { name, dataUrl }
+  let stagedNewLeadFiles = []; // Array de File
   let isGenerating = false;
   let toastTimer = null;
 
-  // Registro de pestaña activa dentro de cada burbuja de respuesta (msgId -> 'opt1'|'opt2'|'rem'|'graf')
   const bubbleTabState = {};
-  // Registro de notificaciones ya sonadas para disparar campanita cuando aparece una nueva
   const seenNotifIds = new Set();
   let initialNotifHydrated = false;
 
@@ -51,7 +50,7 @@
     el.textContent = msg;
     el.classList.add("show");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove("show"), 2500);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2700);
   }
 
   function escapeHtml(str) {
@@ -121,13 +120,14 @@
   }
 
   async function probeCloudflareHealth() {
-    if (window.location.hostname.endsWith("github.io") || window.location.protocol === "file:") {
+    const workerBase = ENGINE.getWorkerApiBase(aiConfig);
+    if (!workerBase && (window.location.hostname.endsWith("github.io") || window.location.protocol === "file:")) {
       cloudHealth = { ok: false, ai: false, kv: false };
       updateAiPill();
       return;
     }
     try {
-      const resp = await fetch("/api/health", { cache: "no-store" });
+      const resp = await fetch(`${workerBase}/api/health`, { cache: "no-store" });
       if (resp.ok) {
         const json = await resp.json();
         if (json && json.ok) {
@@ -141,21 +141,29 @@
   }
 
   function getEffectiveEngineLabel() {
-    const p = aiConfig.provider || "auto";
-    if (p === "auto") {
-      if (aiConfig.apiKey) return `${(aiConfig.keyProvider || "gemini").toUpperCase()} API`;
-      if (cloudHealth.ai) return "Cloudflare AI";
-      return "Motor Maruz";
+    const eff = ENGINE.resolveProvider(aiConfig, cloudHealth.ai);
+    if (!ENGINE.hasRealAiConfigured(aiConfig, cloudHealth.ai)) {
+      return "Activar IA";
     }
-    if (p === "native") return "Motor Maruz";
-    if (p === "cloudflare") return cloudHealth.ai ? "Cloudflare AI" : "CF AI";
-    return aiConfig.apiKey ? `${p.toUpperCase()} API` : "Sin API Key";
+    if (eff === "cloudflare") return "IA · Cloudflare";
+    if (eff === "gemini") return "IA · Gemini";
+    if (eff === "openai") return "IA · OpenAI";
+    if (eff === "groq") return "IA · Groq";
+    if (eff === "openrouter") return "IA · OpenRouter";
+    return "IA Real";
   }
 
   function updateAiPill() {
+    const isReal = ENGINE.hasRealAiConfigured(aiConfig, cloudHealth.ai);
     $("aiPillText").textContent = getEffectiveEngineLabel();
-    const live = Boolean(aiConfig.apiKey) || cloudHealth.ai;
-    $("btnOpenAiQuick").classList.toggle("is-live", live);
+    const pill = $("btnOpenAiQuick");
+    pill.classList.toggle("is-live", isReal);
+    pill.classList.toggle("is-warn", !isReal);
+
+    const banner = $("aiOfflineBanner");
+    if (banner) {
+      banner.style.display = isReal ? "none" : "flex";
+    }
   }
 
   /* ==================== EVALUACIÓN GLOBAL DE URGENCIAS Y NOTIFICACIONES ==================== */
@@ -173,7 +181,6 @@
 
     notifications.sort((a, b) => (b.severity === "critical" ? 1 : 0) - (a.severity === "critical" ? 1 : 0));
 
-    // Sonido cuando entra una notificación nueva después de la carga inicial
     let hasBrandNew = false;
     for (const n of notifications) {
       if (!seenNotifIds.has(n.id)) {
@@ -224,13 +231,9 @@
     }
   }
 
-  function closeSheet(sheetId, fromPop = false) {
+  function closeSheet(sheetId) {
     const el = $(sheetId);
-    if (!el || !el.classList.contains("open")) return;
-    el.classList.remove("open");
-    if (!fromPop && history.state?.view === "sheet" && history.state?.sheetId === sheetId) {
-      // Mantiene historial limpio sin forzar salida
-    }
+    if (el) el.classList.remove("open");
   }
 
   function closeAllSheets() {
@@ -245,6 +248,7 @@
     appState.activeClientId = client.id;
     closeAllSheets();
     renderChatView();
+    updateAiPill();
     $("chatView").classList.add("open");
     $("chatView").setAttribute("aria-hidden", "false");
     $("btnFabAdd").classList.add("hidden");
@@ -267,7 +271,7 @@
     renderAllMainViews();
   }
 
-  /* ==================== TAB 1: RENDER LISTA DE CHATS (WHATSAPP) ==================== */
+  /* ==================== TAB 1: LISTA DE CHATS (WHATSAPP) ==================== */
 
   function renderChatsList(evalData) {
     const { map } = evalData;
@@ -289,9 +293,6 @@
       );
     });
 
-    // Regla exacta solicitada:
-    // 1) Urgentes (rojo primero, luego naranja) SIEMPRE arriba
-    // 2) El resto organizado por último mensaje / respuesta arriba (como WhatsApp)
     const urgentClients = filtered
       .filter((c) => map.get(c.id).level !== "normal")
       .sort((a, b) => {
@@ -325,6 +326,14 @@
           preview = `✓ Tú: ${String(chosen || "").replace(/^>\s*/gm, "").replace(/\*/g, "").slice(0, 72)}`;
         } else if (lastMsg.role === "feedback") {
           preview = `🧠 Nota: ${lastMsg.text}`;
+        } else if (lastMsg.role === "system_notice") {
+          preview = lastMsg.text;
+        } else if (lastMsg.role === "context_image") {
+          preview = `📷 ${lastMsg.text || "Captura en historial"}`;
+        } else if (lastMsg.role === "history_advisor") {
+          preview = `📤 Hist. Tú: ${lastMsg.text}`;
+        } else if (lastMsg.role === "history_client") {
+          preview = `📥 Hist.: ${lastMsg.text}`;
         } else {
           preview = lastMsg.text || "📷 Captura de pantalla";
         }
@@ -383,7 +392,6 @@
     const bogota = ALERTS.getBogotaNowParts(now);
     const todayStr = bogota.dateStr;
 
-    // 8 días: -2, -1, 0 (HOY), +1, +2, +3, +4, +5
     const dayOffsets = [-2, -1, 0, 1, 2, 3, 4, 5];
     const days = dayOffsets.map((off) => {
       const ds = ALERTS.addDaysDateStr(todayStr, off);
@@ -401,12 +409,10 @@
     const windowSpan = windowEnd - windowStart;
     const nowPct = Math.max(0, Math.min(100, ((now.getTime() - windowStart) / windowSpan) * 100));
 
-    // KPIs de velocidad y embudo
     const citasCount = appState.clients.filter((c) => c.stage === "cita_programada").length;
     const terrenoCount = appState.clients.filter((c) => c.stage === "visita_terreno").length;
     const prontoCount = appState.clients.filter((c) => c.stage === "pronto_cierre").length;
 
-    // Velocidad promedio cita -> visita (en horas)
     const speedSamples = appState.clients
       .filter((c) => c.scheduledAt && c.visitedAt)
       .map((c) => Math.max(1, (Date.parse(c.visitedAt) - Date.parse(c.scheduledAt)) / 3600000));
@@ -433,10 +439,7 @@
     const headHtml = `<div class="gantt-days-head">
       <div class="gantt-head-cell sticky-col">Cliente (ID)</div>
       ${days
-        .map(
-          (d) =>
-            `<div class="gantt-head-cell ${d.offset === 0 ? "is-today" : ""}">${escapeHtml(d.label)}</div>`
-        )
+        .map((d) => `<div class="gantt-head-cell ${d.offset === 0 ? "is-today" : ""}">${escapeHtml(d.label)}</div>`)
         .join("")}
     </div>`;
 
@@ -450,7 +453,9 @@
             const startMs = Date.parse(c.createdAt || now.toISOString()) || now.getTime();
             const apptMs = ALERTS.getAppointmentTimestamp(c);
             let barStartMs = Math.max(windowStart, Math.min(windowEnd - 12 * 3600000, startMs));
-            let barEndMs = apptMs ? Math.max(barStartMs + 16 * 3600000, apptMs + 6 * 3600000) : Math.max(barStartMs + 22 * 3600000, now.getTime() + 18 * 3600000);
+            let barEndMs = apptMs
+              ? Math.max(barStartMs + 16 * 3600000, apptMs + 6 * 3600000)
+              : Math.max(barStartMs + 22 * 3600000, now.getTime() + 18 * 3600000);
             if (c.stage === "pronto_cierre" || c.stage === "visita_terreno") {
               barEndMs = Math.max(barEndMs, now.getTime() + 36 * 3600000);
             }
@@ -488,7 +493,6 @@
 
     $("ganttTable").innerHTML = headHtml + rowsHtml;
 
-    // Lista prioritaria de Prontos de Cierre (ya fueron a terreno)
     const hotClosers = appState.clients.filter((c) => c.stage === "pronto_cierre" || c.stage === "visita_terreno");
     $("hotClosersList").innerHTML = hotClosers.length
       ? hotClosers
@@ -504,7 +508,7 @@
             </div>`;
           })
           .join("")
-      : `<div class="status-box">Cuando un cliente visite terreno, muévelo a <strong>Visita a terreno</strong> o <strong>Pronto de cierre</strong> para hacerle marcación estrecha aquí.</div>`;
+      : `<div class="status-box">Cuando un cliente visite terreno, muévelo a <strong>Visita a terreno</strong> o <strong>Pronto de cierre</strong> para hacerle seguimiento estrecho aquí.</div>`;
   }
 
   /* ==================== TAB 3: NOTIFICACIONES INTERACTIVAS ==================== */
@@ -550,7 +554,9 @@
   function updateBottomBadges(evalData) {
     const { map, notifications } = evalData;
     const urgentChats = appState.clients.filter((c) => map.get(c.id).level !== "normal").length;
-    const citasYProntos = appState.clients.filter((c) => ["cita_programada", "visita_terreno", "pronto_cierre"].includes(c.stage)).length;
+    const citasYProntos = appState.clients.filter((c) =>
+      ["cita_programada", "visita_terreno", "pronto_cierre"].includes(c.stage)
+    ).length;
 
     const bChats = $("badgeChatsCount");
     bChats.style.display = urgentChats > 0 ? "inline-flex" : "none";
@@ -590,7 +596,6 @@
     $("chatHeaderSub").textContent = `${client.name ? client.name + " · " : ""}${proj.name} · ${stage.short}`;
     $("btnChatOpenWa").href = STORAGE.buildWhatsAppUrl(client.phone);
 
-    // Strip contextual clickeable
     const apptLabel = client.appointmentDate
       ? `${ALERTS.formatShortDateEs(client.appointmentDate)}${client.appointmentSlot ? " " + client.appointmentSlot : ""}`
       : "Programar cita";
@@ -612,16 +617,51 @@
     const msgContainer = $("chatMessages");
     const msgs = client.messages || [];
 
-    if (!msgs.length) {
+    if (!msgs.length && !isGenerating) {
       msgContainer.innerHTML = `<div class="chat-system-pill">
         🔒 Memoria iniciada para <strong>${escapeHtml(STORAGE.formatPhoneDisplay(client.phone))}</strong> (${escapeHtml(proj.name)}).<br/>
-        Escribe abajo lo que habló el cliente o sube una captura de pantalla para generar tus respuestas listas para copiar.
+        Sube un archivo <code>.txt</code>, <code>.zip</code>, <code>.rar</code> o capturas con <b>📎</b> para cargar el historial sin responder aún, o escribe directamente para recibir tus opciones.
       </div>`;
       return;
     }
 
-    msgContainer.innerHTML = msgs
+    let html = msgs
       .map((m) => {
+        if (m.role === "system_notice") {
+          return `<div class="chat-system-pill">${escapeHtml(m.text)}</div>`;
+        }
+
+        if (m.role === "history_client") {
+          return `<article class="bubble-history-client">
+            <div class="bubble-label" style="color:#334155;">
+              <span>📥 Historial · ${escapeHtml(m.senderLabel || "Cliente")}</span>
+              <span>${escapeHtml(formatWaListTime(m.createdAt))}</span>
+            </div>
+            <div class="bubble-text">${escapeHtml(m.text)}</div>
+          </article>`;
+        }
+
+        if (m.role === "history_advisor") {
+          return `<article class="bubble-history-advisor">
+            <div class="bubble-label">
+              <span>📤 Historial · ${escapeHtml(m.senderLabel || "Tú")}</span>
+              <span>${escapeHtml(formatWaListTime(m.createdAt))}</span>
+            </div>
+            <div class="bubble-text">${escapeHtml(m.text)}</div>
+          </article>`;
+        }
+
+        if (m.role === "context" || m.role === "context_image") {
+          return `<article class="bubble-context-doc">
+            <div class="bubble-label" style="color:#92400e;">
+              <span>📚 Contexto cargado · ${escapeHtml(m.senderLabel || m.importedFrom || "Memoria")}</span>
+              <span>${escapeHtml(formatWaListTime(m.createdAt))}</span>
+            </div>
+            ${m.text ? `<div class="bubble-text">${escapeHtml(m.text)}</div>` : ""}
+            ${m.imageDataUrl ? `<img class="bubble-img" src="${m.imageDataUrl}" data-lightbox="${m.imageDataUrl}" alt="Captura de contexto" />` : m.hadImage ? `<div class="hint">[Captura previa en memoria]</div>` : ""}
+          </article>`;
+        }
+
         if (m.role === "client" || m.role === "feedback") {
           const isFb = m.role === "feedback";
           return `<article class="bubble-out ${isFb ? "is-feedback" : ""}">
@@ -634,19 +674,27 @@
           </article>`;
         }
 
-        // Burbuja del Asistente (pestañas compactas móviles: Opción 1 | Opción 2 | Recordación | Gráficos)
+        // Burbuja del Asistente
         const activeBTab = bubbleTabState[m.id] || (m.mode === "reminder" ? "rem" : "opt1");
         let bodyHtml = "";
         let copyText = m.option1 || "";
         let copyLabel = "📋 Copiar Opción 1";
         let copyOptNum = 1;
 
+        const analysisHtml = m.aiAnalysis
+          ? `<div class="ai-analysis-box ${m.isRealAI ? "" : "is-template"}">
+              <strong>${m.isRealAI ? "🧠 Análisis IA:" : "⚡ Modo sin IA:"}</strong> ${escapeHtml(m.aiAnalysis)}
+              ${!m.isRealAI ? ` <button type="button" data-open-ai-from-bubble="1" style="border:none;background:#d97706;color:#fff;border-radius:999px;padding:2px 8px;font-size:0.68rem;font-weight:700;cursor:pointer;margin-left:4px;">Activar IA real</button>` : ""}
+            </div>`
+          : "";
+
         if (activeBTab === "opt1") {
           copyText = m.option1 || "";
           copyLabel = "📋 Copiar Opción 1";
           copyOptNum = 1;
           const q = ENGINE.analyzeQuoteRule(copyText);
-          bodyHtml = `<div class="bubble-tech-meta">
+          bodyHtml = `${analysisHtml}
+            <div class="bubble-tech-meta">
               <span class="tech-pill">${escapeHtml(m.closingTechnique1 || "Cierre")}</span>
               <span class="hint">${escapeHtml(m.engineUsed || "Asistente")}${q.longLines ? ` · &gt; ${q.quotedLongLines}/${q.longLines}` : ""}</span>
             </div>
@@ -656,7 +704,8 @@
           copyLabel = "📋 Copiar Opción 2";
           copyOptNum = 2;
           const q = ENGINE.analyzeQuoteRule(copyText);
-          bodyHtml = `<div class="bubble-tech-meta">
+          bodyHtml = `${analysisHtml}
+            <div class="bubble-tech-meta">
               <span class="tech-pill">${escapeHtml(m.closingTechnique2 || "Cierre alternativo")}</span>
               <span class="hint">${escapeHtml(m.engineUsed || "Asistente")}${q.longLines ? ` · &gt; ${q.quotedLongLines}/${q.longLines}` : ""}</span>
             </div>
@@ -721,12 +770,92 @@
       })
       .join("");
 
+    if (isGenerating) {
+      const label = ENGINE.hasRealAiConfigured(aiConfig, cloudHealth.ai)
+        ? `Analizando historial (${msgs.length} msgs) con ${getEffectiveEngineLabel()}`
+        : "Preparando respuesta desde memoria";
+      html += `<div class="ai-thinking-bubble">
+        <span>🧠 ${escapeHtml(label)}</span>
+        <span class="typing-dots"><i></i><i></i><i></i></span>
+      </div>`;
+    }
+
+    msgContainer.innerHTML = html;
     msgContainer.scrollTop = msgContainer.scrollHeight;
   }
 
-  /* ==================== GENERACIÓN DE RESPUESTA DENTRO DEL CHAT ==================== */
+  /* ==================== IMPORTAR CONTEXTO EN CLIENTE (SIN RESPUESTA AUTOMÁTICA) ==================== */
 
-  async function sendInActiveChat(overrideText = null, mode = "client") {
+  async function importContextIntoClient(client, files, rawPastedText) {
+    const advisorName = appState.matrix.advisorName || "Jean Carlos";
+    let addedTextMsgs = 0;
+    let addedImgs = 0;
+    const warnings = [];
+    const sources = [];
+
+    if (files && files.length) {
+      const res = await IMPORTER.processFiles(files, advisorName);
+      if (res.messages.length) {
+        client.messages.push(...res.messages);
+        addedTextMsgs += res.textMessageCount;
+        addedImgs += res.imageCount;
+      }
+      if (res.processedNames.length) sources.push(...res.processedNames);
+      if (res.warnings.length) warnings.push(...res.warnings);
+      if (!client.name && res.detectedClientName) client.name = res.detectedClientName;
+      if (res.detectedProjectId) client.projectId = res.detectedProjectId;
+    }
+
+    if (rawPastedText && rawPastedText.trim()) {
+      const parsed = IMPORTER.parseWhatsAppText(rawPastedText, advisorName, "Texto pegado");
+      if (parsed.messages.length) {
+        client.messages.push(...parsed.messages);
+        addedTextMsgs += parsed.messages.length;
+        sources.push(parsed.format === "whatsapp" ? "Historial pegado" : "Notas de contexto");
+      }
+      if (!client.name && parsed.detectedClientName) client.name = parsed.detectedClientName;
+      const proj = DATA.detectProjectFromText(parsed.fullCorpus, null);
+      if (proj) client.projectId = proj.id;
+    }
+
+    if (addedTextMsgs > 0 || addedImgs > 0) {
+      const summaryParts = [];
+      if (addedTextMsgs > 0) summaryParts.push(`${addedTextMsgs} mensajes`);
+      if (addedImgs > 0) summaryParts.push(`${addedImgs} capturas`);
+      const nowIso = new Date().toISOString();
+      client.messages.push({
+        id: `sys_${Date.now()}`,
+        role: "system_notice",
+        text: `📚 Contexto guardado en memoria (${summaryParts.join(" y ")}${sources.length ? " · " + sources.join(", ") : ""}). Sin respuesta automática — escribe cuando quieras que analice y te responda.`,
+        createdAt: nowIso
+      });
+      client.updatedAt = nowIso;
+    }
+
+    return { addedTextMsgs, addedImgs, warnings };
+  }
+
+  /* ==================== ENVIAR MENSAJE / SOLO CONTEXTO EN CHAT ==================== */
+
+  function setComposerMode(mode) {
+    chatSendMode = mode === "context" ? "context" : "reply";
+    document.querySelectorAll("[data-cmode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.cmode === chatSendMode);
+    });
+    const ta = $("inputChatComposer");
+    const sendBtn = $("btnChatSend");
+    if (chatSendMode === "context") {
+      ta.placeholder = "Pega historial o contexto (se guarda sin responder)...";
+      sendBtn.textContent = "📥";
+      sendBtn.style.background = "#b45309";
+    } else {
+      ta.placeholder = "Escribe o pega captura...";
+      sendBtn.textContent = "➤";
+      sendBtn.style.background = "";
+    }
+  }
+
+  async function sendInActiveChat(overrideText = null, forcedMode = null) {
     if (isGenerating) return;
     const client = getClientById(openChatClientId);
     if (!client) return;
@@ -734,45 +863,112 @@
     const inputEl = $("inputChatComposer");
     const rawText = overrideText !== null ? overrideText : inputEl.value.trim();
 
-    if (!rawText && !stagedImageDataUrl && mode !== "reminder") {
+    // Modo SOLO CARGAR CONTEXTO (sin responder)
+    if (forcedMode === "context" || (!forcedMode && chatSendMode === "context")) {
+      if (!rawText && !stagedChatImages.length) {
+        showToast("Escribe texto, pega historial o adjunta capturas/.txt/.zip/.rar.");
+        return;
+      }
+
+      const imgsToSave = [...stagedChatImages];
+      inputEl.value = "";
+      inputEl.style.height = "auto";
+      clearStagedImages();
+
+      const nowIso = new Date().toISOString();
+      let addedImgs = 0;
+      for (const im of imgsToSave) {
+        addedImgs++;
+        client.messages.push({
+          id: `ctx_img_${Date.now()}_${addedImgs}`,
+          role: "context_image",
+          senderLabel: im.name || "Captura",
+          text: `Captura de contexto (${im.name || "imagen"})`,
+          imageDataUrl: im.dataUrl,
+          createdAt: nowIso
+        });
+      }
+
+      let addedTxt = 0;
+      if (rawText) {
+        const parsed = IMPORTER.parseWhatsAppText(rawText, appState.matrix.advisorName || "Jean Carlos", "Contexto manual");
+        if (parsed.messages.length) {
+          client.messages.push(...parsed.messages);
+          addedTxt += parsed.messages.length;
+          if (!client.name && parsed.detectedClientName) client.name = parsed.detectedClientName;
+          const proj = DATA.detectProjectFromText(parsed.fullCorpus, null);
+          if (proj) client.projectId = proj.id;
+        }
+      }
+
+      client.messages.push({
+        id: `sys_${Date.now()}`,
+        role: "system_notice",
+        text: `📚 Contexto agregado a la memoria (${addedTxt} mensajes, ${addedImgs} capturas). Sin respuesta automática.`,
+        createdAt: new Date().toISOString()
+      });
+      client.updatedAt = new Date().toISOString();
+      persist();
+      renderChatView();
+      renderAllMainViews();
+      // Cambia automáticamente a modo Responder para el siguiente mensaje
+      setComposerMode("reply");
+      showToast("📥 Contexto guardado sin responder. Ya puedes pedir respuesta.");
+      return;
+    }
+
+    // Modo RESPONDER (IA)
+    const mode = forcedMode || "client";
+    if (!rawText && !stagedChatImages.length && mode !== "reminder") {
+      // Si el cliente YA tiene contexto cargado, permite pedir análisis del historial con 1 toque
+      if (client.messages.length > 0) {
+        return sendInActiveChat("Analiza el historial cargado y dame la mejor respuesta para enviar ahora al cliente.", "client");
+      }
       showToast("Escribe lo que habló el cliente o adjunta una captura.");
       inputEl.focus();
       return;
     }
 
     if (rawText) {
-      const detected = DATA.detectProjectFromText(rawText, client.projectId);
-      if (detected && detected.id !== client.projectId) {
-        const lower = rawText.toLowerCase();
-        if (lower.includes(detected.name.toLowerCase()) || lower.includes(detected.id)) {
-          client.projectId = detected.id;
-        }
-      }
+      const detected = DATA.detectProjectFromText(rawText, null);
+      if (detected) client.projectId = detected.id;
     }
 
-    const imgCopy = stagedImageDataUrl;
+    const firstImg = stagedChatImages[0]?.dataUrl || null;
+    const extraImgs = stagedChatImages.slice(1);
     const nowIso = new Date().toISOString();
 
-    if (mode !== "reminder" || rawText || imgCopy) {
+    for (const extra of extraImgs) {
+      client.messages.push({
+        id: `ctx_img_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        role: "context_image",
+        senderLabel: extra.name || "Captura",
+        text: `Captura adjunta (${extra.name || "imagen"})`,
+        imageDataUrl: extra.dataUrl,
+        createdAt: nowIso
+      });
+    }
+
+    if (mode !== "reminder" || rawText || firstImg) {
       client.messages.push({
         id: `msg_${Date.now()}_u`,
         role: mode === "feedback" ? "feedback" : "client",
         text: rawText || (mode === "reminder" ? "Generar recordación de cita." : ""),
-        imageDataUrl: imgCopy || null,
+        imageDataUrl: firstImg,
         createdAt: nowIso
       });
     }
 
     inputEl.value = "";
     inputEl.style.height = "auto";
-    clearStagedImage();
+    clearStagedImages();
     client.updatedAt = nowIso;
     persist();
-    renderChatView();
 
     isGenerating = true;
     $("btnChatSend").disabled = true;
     $("btnChatSend").textContent = "…";
+    renderChatView();
 
     try {
       const proj = DATA.getProjectById(client.projectId);
@@ -783,7 +979,7 @@
         aiConfig,
         userInput: rawText,
         mode,
-        imageDataUrl: imgCopy,
+        imageDataUrl: firstImg,
         allClients: appState.clients,
         cloudflareAvailable: cloudHealth.ai
       });
@@ -793,6 +989,8 @@
         id: msgId,
         role: "assistant",
         mode,
+        isRealAI: res.isRealAI,
+        aiAnalysis: res.aiAnalysis || "",
         engineUsed: res.engineUsed,
         fallbackWarning: res.fallbackWarning || "",
         option1: res.option1,
@@ -815,39 +1013,78 @@
       }
       client.updatedAt = new Date().toISOString();
       persist();
-      renderChatView();
-      renderAllMainViews();
     } catch (err) {
       showToast(`Error: ${err.message}`);
     } finally {
       isGenerating = false;
       $("btnChatSend").disabled = false;
-      $("btnChatSend").textContent = "➤";
+      $("btnChatSend").textContent = chatSendMode === "context" ? "📥" : "➤";
+      renderChatView();
+      renderAllMainViews();
     }
   }
 
-  /* ==================== CAPTURAS DE PANTALLA ==================== */
+  /* ==================== ARCHIVOS Y CAPTURAS EN CHAT ==================== */
 
-  async function stageImage(file) {
-    if (!file || !file.type.startsWith("image/")) return;
-    try {
-      stagedImageDataUrl = await STORAGE.compressImageFile(file);
-      $("stagedImgPreview").src = stagedImageDataUrl;
-      $("stagedImgStrip").style.display = "flex";
-      showToast("Captura lista.");
-    } catch {
-      showToast("No se pudo leer la captura.");
+  function renderStagedImagesBar() {
+    const strip = $("stagedImgStrip");
+    if (!stagedChatImages.length) {
+      strip.style.display = "none";
+      $("stagedImgPreview").removeAttribute("src");
+      return;
     }
+    $("stagedImgPreview").src = stagedChatImages[0].dataUrl;
+    $("stagedImgTitle").textContent =
+      stagedChatImages.length === 1
+        ? `1 captura lista (${stagedChatImages[0].name || "imagen"})`
+        : `${stagedChatImages.length} capturas listas`;
+    strip.style.display = "flex";
   }
 
-  function clearStagedImage() {
-    stagedImageDataUrl = null;
-    $("stagedImgStrip").style.display = "none";
-    $("stagedImgPreview").removeAttribute("src");
+  async function handleChatFilesSelected(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const client = getClientById(openChatClientId);
+    if (!client) return;
+
+    const docFiles = files.filter((f) => /\.(txt|zip|rar|md|csv|log|json)$/i.test(f.name) || f.type.startsWith("text/"));
+    const imgFiles = files.filter((f) => f.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name));
+
+    // Documentos (.txt, .zip, .rar) siempre se importan al historial SIN responder automáticamente
+    if (docFiles.length > 0) {
+      showToast("📂 Procesando archivo(s) e historial...");
+      const result = await importContextIntoClient(client, files, "");
+      persist();
+      renderChatView();
+      renderAllMainViews();
+      if (result.warnings.length) {
+        showToast(result.warnings[0]);
+      } else {
+        showToast(`📚 Historial cargado (${result.addedTextMsgs} msgs, ${result.addedImgs} cap.) sin responder.`);
+      }
+      return;
+    }
+
+    // Imágenes / capturas: si está en modo contexto o sube varias (>1), las guarda o prepara
+    for (const imgFile of imgFiles.slice(0, 6)) {
+      try {
+        const dataUrl = await STORAGE.compressImageFile(imgFile);
+        stagedChatImages.push({ name: imgFile.name || "captura.jpg", dataUrl });
+      } catch {
+        // ignore
+      }
+    }
+    renderStagedImagesBar();
+    showToast(`${stagedChatImages.length} captura(s) lista(s).`);
+  }
+
+  function clearStagedImages() {
+    stagedChatImages = [];
+    renderStagedImagesBar();
     $("inputChatScreenshot").value = "";
   }
 
-  /* ==================== BUSCADOR / CREADOR (+) ==================== */
+  /* ==================== BUSCADOR / CREADOR (+) CON CARGA DE DOCUMENTOS ==================== */
 
   function populateProjectSelect(el, selectedId = "shalom") {
     el.innerHTML = DATA.PROJECTS.map(
@@ -862,11 +1099,28 @@
     ).join("");
   }
 
+  function renderStagedLeadFiles() {
+    const box = $("stagedLeadFilesList");
+    if (!stagedNewLeadFiles.length) {
+      box.innerHTML = "";
+      return;
+    }
+    box.innerHTML = stagedNewLeadFiles
+      .map(
+        (f, i) =>
+          `<span class="staged-file-chip">📄 ${escapeHtml(f.name)} <button type="button" data-rm-lead-file="${i}" style="border:none;background:none;cursor:pointer;font-weight:800;color:inherit;">✕</button></span>`
+      )
+      .join("");
+  }
+
   function openAddOrFindSheet() {
     populateProjectSelect($("selectNewClientProject"), "shalom");
     $("inputPhoneFindOrCreate").value = "";
     $("inputNewClientName").value = "";
     $("inputNewClientMsg").value = "";
+    stagedNewLeadFiles = [];
+    $("inputNewLeadFiles").value = "";
+    renderStagedLeadFiles();
     updatePhoneMatches("");
     openSheet("sheetAddOrFind");
     setTimeout(() => $("inputPhoneFindOrCreate").focus(), 80);
@@ -911,7 +1165,7 @@
       .join("");
   }
 
-  /* ==================== SHEET LONG-PRESS (CAMBIAR ETAPA / CITA / ELIMINAR) ==================== */
+  /* ==================== SHEET LONG-PRESS / FICHA / HERRAMIENTAS ==================== */
 
   function openLongPressSheet(clientId) {
     const client = getClientById(clientId);
@@ -933,8 +1187,6 @@
 
     openSheet("sheetLongPress");
   }
-
-  /* ==================== SHEET FICHA DEL CLIENTE ==================== */
 
   function openClientInfoSheet() {
     const client = getClientById(openChatClientId);
@@ -967,7 +1219,27 @@
     openSheet("sheetClientInfo");
   }
 
-  /* ==================== SHEETS HERRAMIENTAS (IA, PORTAFOLIO, CIERRES, MATRIZ) ==================== */
+  function readAiFormConfig() {
+    const provider = $("aiProviderSelect").value;
+    const apiKey = $("aiApiKeyInput").value.trim();
+    let keyProvider = aiConfig.keyProvider || "gemini";
+    if (["gemini", "openai", "groq", "openrouter", "custom"].includes(provider)) keyProvider = provider;
+    else if (apiKey.startsWith("AIza")) keyProvider = "gemini";
+    else if (apiKey.startsWith("gsk_")) keyProvider = "groq";
+    else if (apiKey.startsWith("sk-or-")) keyProvider = "openrouter";
+    else if (apiKey.startsWith("sk-")) keyProvider = "openai";
+
+    return {
+      provider,
+      keyProvider,
+      apiKey,
+      model: $("aiModelInput").value.trim() || MODEL_DEFAULTS[keyProvider] || "gemini-2.5-flash",
+      customEndpoint: $("aiCustomEndpoint").value.trim(),
+      cloudflareWorkerUrl: $("aiCloudflareWorkerUrl").value.trim(),
+      enforceQuoteRule: $("chkEnforceQuoteRule").checked,
+      syncRoomKey: $("inputSyncRoomKey").value.trim()
+    };
+  }
 
   function openAiSheet() {
     $("aiProviderSelect").value = aiConfig.provider || "auto";
@@ -976,17 +1248,22 @@
     $("btnToggleKeyVis").textContent = "Ver";
     $("aiModelInput").value = aiConfig.model || MODEL_DEFAULTS[aiConfig.provider] || "gemini-2.5-flash";
     $("aiCustomEndpoint").value = aiConfig.customEndpoint || "";
+    $("aiCloudflareWorkerUrl").value = aiConfig.cloudflareWorkerUrl || "";
     $("chkEnforceQuoteRule").checked = aiConfig.enforceQuoteRule !== false;
     $("inputSyncRoomKey").value = aiConfig.syncRoomKey || "";
     $("customEndpointWrap").style.display = $("aiProviderSelect").value === "custom" ? "flex" : "none";
+    $("aiTestResultBox").style.display = "none";
 
     const box = $("cfHealthBox");
     if (cloudHealth.ok) {
       box.className = "status-box ok";
-      box.innerHTML = `<strong>✅ Cloudflare Workers activo</strong> · Workers AI nativa: <strong>${cloudHealth.ai ? "ON" : "OFF"}</strong> · KV Sync: <strong>${cloudHealth.kv ? "ON" : "Opcional"}</strong>.`;
+      box.innerHTML = `<strong>✅ IA Real en Cloudflare Workers activa</strong> · Llama 3.3 70B + Visión: <strong>${cloudHealth.ai ? "ON" : "OFF"}</strong> · KV Sync: <strong>${cloudHealth.kv ? "ON" : "Opcional"}</strong>.`;
+    } else if (aiConfig.apiKey) {
+      box.className = "status-box ok";
+      box.innerHTML = `<strong>✅ API Key cargada (${getEffectiveEngineLabel()})</strong> · Usa <strong>Probar IA Real</strong> abajo para verificar conexión en vivo.`;
     } else {
       box.className = "status-box";
-      box.innerHTML = `<strong>ℹ️ Modo GitHub Pages / Local</strong> · Pega tu API Key (Gemini/OpenAI/Groq) para IA completa con lectura de capturas, usa el Motor Nativo sin clave, o conéctalo en Cloudflare Workers.`;
+      box.innerHTML = `<strong>⚠️ Aún sin IA real conectada.</strong> Para que la IA lea tus historiales (.txt/.zip/.rar) y capturas de pantalla en profundidad, pega una API Key gratuita de <strong>Google Gemini</strong> o <strong>Groq</strong>, o pega la URL de tu <strong>Cloudflare Worker</strong>.`;
     }
     openSheet("sheetAiConfig");
   }
@@ -1049,10 +1326,9 @@
     openSheet("sheetMatrix");
   }
 
-  /* ==================== GESTOS ANDROID (SWIPE TABS + SWIPE BACK + LONG PRESS) ==================== */
+  /* ==================== GESTOS ANDROID ==================== */
 
   function bindAndroidGestures() {
-    // 1) Botón atrás nativo de Android (popstate)
     window.addEventListener("popstate", () => {
       const openSheets = document.querySelectorAll(".sheet-backdrop.open");
       if (openSheets.length) {
@@ -1063,12 +1339,9 @@
         $("lightboxWrap").classList.remove("open");
         return;
       }
-      if (openChatClientId) {
-        closeClientChat();
-      }
+      if (openChatClientId) closeClientChat();
     });
 
-    // 2) Swipe izquierdo/derecho entre pestañas (Chats <-> Gantt <-> Notificaciones)
     const vp = $("tabsViewport");
     let tStartX = 0;
     let tStartY = 0;
@@ -1078,8 +1351,7 @@
       "touchstart",
       (e) => {
         if (openChatClientId || e.touches.length !== 1) return;
-        const target = e.target;
-        tIgnore = Boolean(target.closest(".gantt-scroll-wrap, .wa-filter-chips, input, textarea"));
+        tIgnore = Boolean(e.target.closest(".gantt-scroll-wrap, .wa-filter-chips, input, textarea"));
         tStartX = e.touches[0].clientX;
         tStartY = e.touches[0].clientY;
       },
@@ -1101,7 +1373,6 @@
       { passive: true }
     );
 
-    // 3) Swipe desde borde izquierdo dentro del Chat para volver (gesto atrás Android)
     const chatEl = $("chatView");
     let cStartX = 0;
     let cStartY = 0;
@@ -1134,9 +1405,7 @@
           chatEl.style.transform = "";
           return;
         }
-        if (dx > 0) {
-          chatEl.style.transform = `translateX(${dx}px)`;
-        }
+        if (dx > 0) chatEl.style.transform = `translateX(${dx}px)`;
       },
       { passive: true }
     );
@@ -1148,16 +1417,12 @@
         cDragging = false;
         chatEl.classList.remove("swiping");
         const dx = e.changedTouches[0].clientX - cStartX;
-        if (dx > 85) {
-          closeClientChat();
-        } else {
-          chatEl.style.transform = "";
-        }
+        if (dx > 85) closeClientChat();
+        else chatEl.style.transform = "";
       },
       { passive: true }
     );
 
-    // 4) Mantener oprimido (Long Press) en cualquier fila de chat
     const listEl = $("chatsListContainer");
     let lpTimer = null;
     let lpTriggered = false;
@@ -1198,17 +1463,12 @@
         if (!lpTimer) return;
         const dx = Math.abs(e.touches[0].clientX - lpStartX);
         const dy = Math.abs(e.touches[0].clientY - lpStartY);
-        if (dx > 12 || dy > 12) {
-          cancelLongPress(e.target.closest(".chat-row"));
-        }
+        if (dx > 12 || dy > 12) cancelLongPress(e.target.closest(".chat-row"));
       },
       { passive: true }
     );
 
-    listEl.addEventListener("touchend", (e) => {
-      cancelLongPress(e.target.closest(".chat-row"));
-    });
-
+    listEl.addEventListener("touchend", (e) => cancelLongPress(e.target.closest(".chat-row")));
     listEl.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;
       const row = e.target.closest(".chat-row");
@@ -1218,7 +1478,6 @@
     listEl.addEventListener("mouseup", (e) => cancelLongPress(e.target.closest(".chat-row")));
     listEl.addEventListener("mouseleave", () => clearTimeout(lpTimer));
 
-    // Clic derecho también abre menú de etapa/eliminar en PC
     listEl.addEventListener("contextmenu", (e) => {
       const row = e.target.closest(".chat-row");
       if (!row) return;
@@ -1242,7 +1501,7 @@
     });
   }
 
-  /* ==================== RESPUESTAS RÁPIDAS EN NOTIFICACIONES ==================== */
+  /* ==================== NOTIFICACIONES & CLOUD SYNC ==================== */
 
   function handleNotificationReplyText(clientId, text) {
     const client = getClientById(clientId);
@@ -1260,7 +1519,6 @@
       createdAt: nowIso
     });
 
-    // Inferencia automática de etapa según lo que contestó Jean Carlos
     if (/(cerro|firmo|separo|pago|compro)/.test(norm)) {
       client.stage = "cerrado";
     } else if (/(pronto|cierre|trae|inicial|casi)/.test(norm)) {
@@ -1280,20 +1538,19 @@
     showToast(`Actualizado en memoria de ${STORAGE.formatPhoneDisplay(client.phone)}.`);
   }
 
-  /* ==================== CLOUDFLARE KV & JSON BACKUP ==================== */
-
   async function syncCloud(dir) {
     const room = $("inputSyncRoomKey").value.trim();
     if (room.length < 6) {
       showToast("Usa una clave de mínimo 6 caracteres.");
       return;
     }
+    const base = ENGINE.getWorkerApiBase(readAiFormConfig());
     aiConfig.syncRoomKey = room;
     STORAGE.saveAiConfig(aiConfig);
 
     try {
       if (dir === "push") {
-        const resp = await fetch(`/api/sync?room=${encodeURIComponent(room)}`, {
+        const resp = await fetch(`${base}/api/sync?room=${encodeURIComponent(room)}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ clients: appState.clients, matrix: appState.matrix })
@@ -1302,7 +1559,7 @@
         if (!resp.ok || !data.ok) throw new Error(data.error || "Error subiendo a Cloudflare KV");
         showToast("☁️ Sincronizado en Cloudflare KV.");
       } else {
-        const resp = await fetch(`/api/sync?room=${encodeURIComponent(room)}`);
+        const resp = await fetch(`${base}/api/sync?room=${encodeURIComponent(room)}`);
         const data = await resp.json();
         if (!resp.ok || !data.ok) throw new Error(data.error || "Error descargando de KV");
         if (!data.data) {
@@ -1320,22 +1577,18 @@
     }
   }
 
-  /* ==================== EVENTOS GENERALES ==================== */
+  /* ==================== EVENTOS ==================== */
 
   function bindEvents() {
-    // Barra inferior (3 pestañas)
     document.querySelectorAll(".nav-tab").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.nav));
     });
 
-    // Botón flotante (+)
     $("btnFabAdd").addEventListener("click", openAddOrFindSheet);
-
-    // Topbar acciones
     $("btnOpenAiQuick").addEventListener("click", openAiSheet);
+    $("aiOfflineBanner").addEventListener("click", openAiSheet);
     $("btnOpenToolsMenu").addEventListener("click", () => openSheet("sheetToolsMenu"));
 
-    // Menú herramientas
     $("menuGoAi").addEventListener("click", () => {
       closeSheet("sheetToolsMenu");
       openAiSheet();
@@ -1355,7 +1608,6 @@
       openMatrixSheet();
     });
 
-    // Cerrar sheets
     document.querySelectorAll("[data-close-sheet]").forEach((btn) => {
       btn.addEventListener("click", () => closeSheet(btn.dataset.closeSheet));
     });
@@ -1365,7 +1617,6 @@
       });
     });
 
-    // Búsqueda y filtros de Chats
     $("inputSearchChats").addEventListener("input", (e) => {
       chatSearch = e.target.value;
       renderAllMainViews();
@@ -1379,7 +1630,6 @@
       renderAllMainViews();
     });
 
-    // Filtros del Gantt y clic en filas del Gantt
     $("ganttFilterChips").addEventListener("click", (e) => {
       const chip = e.target.closest(".wa-chip");
       if (!chip) return;
@@ -1398,11 +1648,25 @@
       if (item) openClientChat(item.dataset.openHot);
     });
 
-    // Sheet (+) buscar/crear número de celular
+    // (+) Nuevo lead / buscar celular + archivos de contexto
     $("inputPhoneFindOrCreate").addEventListener("input", (e) => updatePhoneMatches(e.target.value));
     $("phoneLiveMatches").addEventListener("click", (e) => {
       const item = e.target.closest("[data-jump-client]");
       if (item) openClientChat(item.dataset.jumpClient);
+    });
+
+    $("inputNewLeadFiles").addEventListener("change", (e) => {
+      const chosen = Array.from(e.target.files || []);
+      stagedNewLeadFiles.push(...chosen);
+      renderStagedLeadFiles();
+      e.target.value = "";
+    });
+
+    $("stagedLeadFilesList").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-rm-lead-file]");
+      if (!btn) return;
+      stagedNewLeadFiles.splice(Number(btn.dataset.rmLeadFile), 1);
+      renderStagedLeadFiles();
     });
 
     $("formAddOrFind").addEventListener("submit", async (e) => {
@@ -1420,39 +1684,57 @@
         return;
       }
 
-      const nowIso = new Date().toISOString();
-      const firstMsg = $("inputNewClientMsg").value.trim();
-      const newClient = {
-        id: phoneId,
-        phone: phoneId,
-        name: $("inputNewClientName").value.trim(),
-        projectId: $("selectNewClientProject").value || "shalom",
-        stage: "contacto",
-        transport: "por_definir",
-        appointmentDate: "",
-        appointmentSlot: "",
-        budgetNote: "",
-        notes: "",
-        createdAt: nowIso,
-        scheduledAt: null,
-        visitedAt: null,
-        updatedAt: nowIso,
-        alertSnoozedUntil: null,
-        messages: []
-      };
+      const submitBtn = $("btnSubmitPhone");
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Procesando contexto...";
 
-      appState.clients.unshift(newClient);
-      persist();
-      renderAllMainViews();
-      openClientChat(newClient.id);
-      showToast(`Cliente ${STORAGE.formatPhoneDisplay(phoneId)} creado.`);
+      try {
+        const nowIso = new Date().toISOString();
+        const pastedContext = $("inputNewClientMsg").value.trim();
+        const newClient = {
+          id: phoneId,
+          phone: phoneId,
+          name: $("inputNewClientName").value.trim(),
+          projectId: $("selectNewClientProject").value || "shalom",
+          stage: "contacto",
+          transport: "por_definir",
+          appointmentDate: "",
+          appointmentSlot: "",
+          budgetNote: "",
+          notes: "",
+          createdAt: nowIso,
+          scheduledAt: null,
+          visitedAt: null,
+          updatedAt: nowIso,
+          alertSnoozedUntil: null,
+          messages: []
+        };
 
-      if (firstMsg) {
-        await sendInActiveChat(firstMsg, "client");
+        // Procesa capturas / .txt / .zip / .rar / texto pegado SIN generar respuesta automática
+        let importStats = { addedTextMsgs: 0, addedImgs: 0, warnings: [] };
+        if (stagedNewLeadFiles.length > 0 || pastedContext) {
+          importStats = await importContextIntoClient(newClient, stagedNewLeadFiles, pastedContext);
+        }
+
+        stagedNewLeadFiles = [];
+        appState.clients.unshift(newClient);
+        persist();
+        renderAllMainViews();
+        openClientChat(newClient.id);
+
+        if (importStats.warnings.length) {
+          showToast(importStats.warnings[0]);
+        } else if (importStats.addedTextMsgs > 0 || importStats.addedImgs > 0) {
+          showToast(`📚 Historial cargado (${importStats.addedTextMsgs} msgs, ${importStats.addedImgs} cap.) sin responder aún.`);
+        } else {
+          showToast(`Cliente ${STORAGE.formatPhoneDisplay(phoneId)} creado.`);
+        }
+      } finally {
+        submitBtn.disabled = false;
       }
     });
 
-    // Sheet Long-Press (cambiar etapa, guardar cita, abrir chat, eliminar)
+    // Long-press sheet
     $("lpStageGrid").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-lp-stage]");
       if (!btn) return;
@@ -1509,7 +1791,7 @@
       showToast("Chat eliminado.");
     });
 
-    // Notificaciones: sonido + prueba + respuestas rápidas
+    // Notificaciones
     $("btnToggleSound").addEventListener("click", () => {
       appState.soundEnabled = !appState.soundEnabled;
       persist();
@@ -1582,7 +1864,7 @@
       input.value = "";
     });
 
-    // Chat pantalla completa: volver, ficha, recordación, enviar, adjuntar
+    // Chat pantalla completa
     $("btnChatBack").addEventListener("click", closeClientChat);
     $("btnChatHeaderInfo").addEventListener("click", openClientInfoSheet);
     $("btnChatInfoMore").addEventListener("click", openClientInfoSheet);
@@ -1616,19 +1898,23 @@
       showToast("Ficha del cliente actualizada.");
     });
 
-    // Atajos rápidos del chat
+    // Selector de modo dentro del chat (Responder vs Solo cargar contexto)
+    document.querySelectorAll("[data-cmode]").forEach((btn) => {
+      btn.addEventListener("click", () => setComposerMode(btn.dataset.cmode));
+    });
+
     document.querySelectorAll(".q-chip").forEach((chip) => {
       chip.addEventListener("click", () => {
         if (chip.dataset.qmode === "reminder") {
           sendInActiveChat("Generar recordación de cita personalizada.", "reminder");
           return;
         }
+        setComposerMode("reply");
         $("inputChatComposer").value = chip.dataset.qtext || "";
         $("inputChatComposer").focus();
       });
     });
 
-    // Auto-altura del textarea + Ctrl+V captura + Enter
     $("inputChatComposer").addEventListener("input", (e) => {
       e.target.style.height = "auto";
       e.target.style.height = `${Math.min(112, e.target.scrollHeight)}px`;
@@ -1636,13 +1922,14 @@
 
     $("inputChatComposer").addEventListener("paste", (e) => {
       const items = e.clipboardData?.items || [];
+      const imgs = [];
       for (const item of items) {
         if (item.type.startsWith("image/")) {
           e.preventDefault();
-          stageImage(item.getAsFile());
-          break;
+          imgs.push(item.getAsFile());
         }
       }
+      if (imgs.length) handleChatFilesSelected(imgs);
     });
 
     $("inputChatComposer").addEventListener("keydown", (e) => {
@@ -1652,14 +1939,24 @@
       }
     });
 
-    $("inputChatScreenshot").addEventListener("change", (e) => {
-      if (e.target.files?.[0]) stageImage(e.target.files[0]);
+    $("inputChatScreenshot").addEventListener("change", async (e) => {
+      if (e.target.files?.length) {
+        await handleChatFilesSelected(e.target.files);
+      }
+      e.target.value = "";
     });
-    $("btnRemoveImg").addEventListener("click", clearStagedImage);
+
+    $("btnSaveImgOnly").addEventListener("click", () => sendInActiveChat(null, "context"));
+    $("btnRemoveImg").addEventListener("click", clearStagedImages);
     $("btnChatSend").addEventListener("click", () => sendInActiveChat());
 
-    // Acciones dentro de burbujas (cambiar pestaña Opción 1/2/Recordación/Gráficos, copiar, resultado, lightbox)
+    // Acciones dentro de burbujas
     $("chatMessages").addEventListener("click", async (e) => {
+      if (e.target.closest("[data-open-ai-from-bubble]")) {
+        openAiSheet();
+        return;
+      }
+
       const img = e.target.closest("[data-lightbox]");
       if (img) {
         $("lightboxImg").src = img.dataset.lightbox;
@@ -1731,7 +2028,7 @@
       if (e.target === $("lightboxWrap")) $("lightboxWrap").classList.remove("open");
     });
 
-    // Configuración IA + Cloudflare KV + Backup JSON
+    // Configuración IA + Prueba en vivo + Cloudflare KV + JSON
     $("aiProviderSelect").addEventListener("change", (e) => {
       const p = e.target.value;
       if (MODEL_DEFAULTS[p]) $("aiModelInput").value = MODEL_DEFAULTS[p];
@@ -1745,29 +2042,38 @@
       $("btnToggleKeyVis").textContent = show ? "Ocultar" : "Ver";
     });
 
-    $("btnSaveAiConfig").addEventListener("click", () => {
-      const provider = $("aiProviderSelect").value;
-      const apiKey = $("aiApiKeyInput").value.trim();
-      let keyProvider = aiConfig.keyProvider || "gemini";
-      if (["gemini", "openai", "groq", "openrouter", "custom"].includes(provider)) keyProvider = provider;
-      else if (apiKey.startsWith("AIza")) keyProvider = "gemini";
-      else if (apiKey.startsWith("gsk_")) keyProvider = "groq";
-      else if (apiKey.startsWith("sk-or-")) keyProvider = "openrouter";
-      else if (apiKey.startsWith("sk-")) keyProvider = "openai";
+    $("btnTestAiConn").addEventListener("click", async () => {
+      const box = $("aiTestResultBox");
+      const btn = $("btnTestAiConn");
+      const testCfg = readAiFormConfig();
+      box.style.display = "block";
+      box.className = "status-box";
+      box.textContent = "⏳ Probando conexión real con el motor de IA...";
+      btn.disabled = true;
 
-      aiConfig = {
-        provider,
-        keyProvider,
-        apiKey,
-        model: $("aiModelInput").value.trim() || MODEL_DEFAULTS[keyProvider] || "gemini-2.5-flash",
-        customEndpoint: $("aiCustomEndpoint").value.trim(),
-        enforceQuoteRule: $("chkEnforceQuoteRule").checked,
-        syncRoomKey: $("inputSyncRoomKey").value.trim()
-      };
+      const res = await ENGINE.testConnection(testCfg, cloudHealth.ai);
+      btn.disabled = false;
+      if (res.ok) {
+        box.className = "status-box ok";
+        box.innerHTML = `<strong>✅ IA Real verificada:</strong> ${escapeHtml(res.model)} respondió en <strong>${res.latencyMs} ms</strong>. Recuerda tocar "Guardar IA".`;
+      } else {
+        box.className = "status-box";
+        box.style.borderColor = "#dc2626";
+        box.innerHTML = `<strong>❌ No se pudo conectar:</strong> ${escapeHtml(res.error)}`;
+      }
+    });
+
+    $("btnSaveAiConfig").addEventListener("click", async () => {
+      aiConfig = readAiFormConfig();
       STORAGE.saveAiConfig(aiConfig);
+      await probeCloudflareHealth();
       updateAiPill();
       closeSheet("sheetAiConfig");
-      showToast(`IA configurada (${getEffectiveEngineLabel()}).`);
+      showToast(
+        ENGINE.hasRealAiConfigured(aiConfig, cloudHealth.ai)
+          ? `🧠 IA Real guardada (${getEffectiveEngineLabel()}).`
+          : "Configuración guardada (sin IA real aún)."
+      );
     });
 
     $("btnSyncPush").addEventListener("click", () => syncCloud("push"));
@@ -1804,7 +2110,6 @@
       e.target.value = "";
     });
 
-    // Portafolio
     $("inputPortfolioSearch").addEventListener("input", (e) => renderPortfolioList(e.target.value));
     $("portfolioList").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-assign-proj]");
@@ -1820,7 +2125,6 @@
       showToast(`Proyecto asignado: ${DATA.getProjectById(client.projectId).name}`);
     });
 
-    // Matriz Maestra
     $("btnSaveMatrix").addEventListener("click", () => {
       appState.matrix = {
         ...appState.matrix,
@@ -1852,7 +2156,6 @@
     renderAllMainViews();
     probeCloudflareHealth();
 
-    // Actualiza reloj, Gantt y notificaciones automáticamente cada 45 segundos
     setInterval(() => {
       updateTopbarClock();
       renderAllMainViews();

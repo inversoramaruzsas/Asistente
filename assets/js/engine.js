@@ -1,15 +1,16 @@
-/* Motor Comercial & IA Multiproveedor · Asistente Maruz (Jean Carlos)
- * Soporta: Google Gemini (con visión de capturas), OpenAI (con visión), Groq, OpenRouter/Custom,
- * Cloudflare Workers AI (/api/ai) y Motor Comercial Nativo Maruz (100% funcional sin API key).
+/* Motor Comercial & IA Real Multiproveedor · Asistente Maruz (Jean Carlos)
+ * Soporta:
+ *  - Google Gemini API (visión múltiple de capturas + historial completo)
+ *  - OpenAI GPT-4o / GPT-4o-mini (visión múltiple + historial completo)
+ *  - Groq API (Llama 3.3 70B / Llama 4 Scout Vision)
+ *  - OpenRouter / Endpoint OpenAI-compatible
+ *  - Cloudflare Workers AI (/api/ai nativo o remoto por URL, Llama 3.3 70B + Llama 3.2 Vision)
+ *  - Respaldo local transparente (solo si no hay IA real conectada, nunca disfrazado de IA)
  */
 
 window.MARUZ_ENGINE = (() => {
   const DATA = window.MARUZ_DATA;
 
-  /**
-   * Obtiene la hora actual en Yopal, Casanare (America/Bogota, UTC-5)
-   * y calcula horarios urgentes dentro de la grilla oficial: 8 a.m., 10 a.m., 2 p.m., 4 p.m.
-   */
   function getYopalSchedule(nowDate = new Date()) {
     const fmt = new Intl.DateTimeFormat("es-CO", {
       timeZone: "America/Bogota",
@@ -83,11 +84,6 @@ window.MARUZ_ENGINE = (() => {
     };
   }
 
-  /**
-   * Aplica la regla de Markdown WhatsApp:
-   * Todo bloque/párrafo que supere las 20 palabras debe iniciar con "> " (sin comillas)
-   * para compactar visualmente el cuerpo del mensaje.
-   */
   function countWords(line) {
     const clean = String(line || "")
       .replace(/^>\s*/, "")
@@ -107,10 +103,7 @@ window.MARUZ_ENGINE = (() => {
       if (!trimmed) return "";
       if (trimmed.startsWith("> ")) return trimmed;
       if (trimmed.startsWith(">")) return "> " + trimmed.slice(1).trim();
-      const words = countWords(trimmed);
-      if (words > 20) {
-        return `> ${trimmed}`;
-      }
+      if (countWords(trimmed) > 20) return `> ${trimmed}`;
       return trimmed;
     });
     return processed.join("\n").replace(/\n{3,}/g, "\n\n").trim();
@@ -123,8 +116,7 @@ window.MARUZ_ENGINE = (() => {
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      const w = countWords(trimmed);
-      if (w > 20) {
+      if (countWords(trimmed) > 20) {
         longLines++;
         if (trimmed.startsWith("> ")) quotedLongLines++;
       }
@@ -137,9 +129,6 @@ window.MARUZ_ENGINE = (() => {
     return "$" + Number(n).toLocaleString("es-CO");
   }
 
-  /**
-   * Construye el resumen de calibración global basado en resultados marcados por el asesor.
-   */
   function buildLearningSummary(clients) {
     const stats = {};
     let totalRated = 0;
@@ -184,19 +173,43 @@ window.MARUZ_ENGINE = (() => {
     };
   }
 
+  function getWorkerApiBase(aiConfig) {
+    const custom = String(aiConfig?.cloudflareWorkerUrl || "").trim().replace(/\/+$/, "");
+    if (custom && /^https?:\/\//i.test(custom)) return custom;
+    return "";
+  }
+
+  function resolveProvider(aiConfig, cloudflareAvailable) {
+    const provider = aiConfig?.provider || "auto";
+    const hasCustomCf = Boolean(getWorkerApiBase(aiConfig));
+    const cfReady = Boolean(cloudflareAvailable || hasCustomCf);
+
+    if (provider === "auto") {
+      if (aiConfig?.apiKey && aiConfig?.keyProvider) return aiConfig.keyProvider;
+      if (aiConfig?.apiKey) return "gemini";
+      if (cfReady) return "cloudflare";
+      return "native";
+    }
+    return provider;
+  }
+
+  function hasRealAiConfigured(aiConfig, cloudflareAvailable) {
+    const eff = resolveProvider(aiConfig, cloudflareAvailable);
+    if (eff === "native") return false;
+    if (eff === "cloudflare") return Boolean(cloudflareAvailable || getWorkerApiBase(aiConfig));
+    return Boolean(aiConfig?.apiKey);
+  }
+
   /**
-   * Construye el System Prompt completo + Contexto del cliente para modelos de IA reales.
+   * Construye el System Prompt completo enfatizando el análisis real del historial importado y capturas.
    */
   function buildSystemPrompt(matrix, project, client, schedule, learning) {
-    const ofertasText = (project.ofertas || [])
-      .map((o) => `• ${o.label}: ${o.resumen}`)
-      .join("\n");
-
+    const ofertasText = (project.ofertas || []).map((o) => `• ${o.label}: ${o.resumen}`).join("\n");
     const mediaLinks = [
-      project.media?.planoPdf ? `Plano PDF: ${project.media.planoPdf}` : "Plano PDF: pendiente en web (usar captura de oficina o Atlas)",
-      project.media?.fotosAereas?.length ? `Fotos aéreas: ${project.media.fotosAereas.join(", ")}` : "Fotos aéreas: usar banco local de salidas a terreno",
+      project.media?.planoPdf ? `Plano PDF: ${project.media.planoPdf}` : "Plano PDF: pendiente en web",
+      project.media?.fotosAereas?.length ? `Fotos aéreas: ${project.media.fotosAereas.join(", ")}` : "Fotos aéreas: banco local",
       project.media?.vista360?.length ? `Vista 360°: ${project.media.vista360.join(", ")}` : "Vista 360°: no disponible",
-      project.media?.videos?.length ? `Videos campo: ${project.media.videos.join(" | ")}` : "Videos campo: usar videos propios de obra/salidas"
+      project.media?.videos?.length ? `Videos campo: ${project.media.videos.join(" | ")}` : "Videos campo: banco local"
     ].join("\n");
 
     const topClosingsText = learning.ranked.length
@@ -204,100 +217,146 @@ window.MARUZ_ENGINE = (() => {
           .slice(0, 4)
           .map((r) => `- ${r.name}: ${r.rate}% respuesta (${r.positive}/${r.total}, ${r.appointments} citas)`)
           .join("\n")
-      : "- Aún sin suficientes calificaciones: prioriza Doble Alternativa, Sentido de Urgencia, Miopía de Valor y Compromiso de Vehículo.";
-
-    const recentFeedbackText = learning.recentLearnings.length
-      ? learning.recentLearnings.join("\n")
-      : "Sin notas previas globales todavía.";
+      : "- Prioriza Doble Alternativa, Sentido de Urgencia, Miopía de Valor y Compromiso de Vehículo.";
 
     return `${matrix.masterRules}
 
-DATOS ACTUALES Y CONTEXTO OPERATIVO:
+INSTRUCCIÓN CRÍTICA DE ANÁLISIS REAL Y COHERENCIA:
+- Analiza CADA mensaje del historial importado (.txt/.zip/.rar), las notas de avance y TODAS las capturas de pantalla adjuntas antes de redactar.
+- NUNCA respondas con una plantilla genérica: adapta el mensaje al detalle específico que preguntó u objetó este cliente.
+- Si en el historial importado ya saludaste al cliente o ya le compartiste los precios, NO vuelvas a presentarte como si fuera primer contacto ni repitas la tabla entera innecesariamente; continúa la conversación de forma natural y coherente desde el último punto hablado.
+- Si hay capturas de pantalla, extrae explícitamente lo que dijo el cliente en ellas y menciónalo en "aiAnalysis".
+
+DATOS OPERATIVOS ACTUALES:
 - Asesor: ${matrix.advisorName} (${matrix.companyName})
 - Oficina: ${matrix.officeAddress}
-- Hora actual en Yopal, Casanare: ${schedule.dateLabel}, ${schedule.timeDisplay} (saludo apropiado: "${schedule.greeting}")
-- Horarios sugeridos inmediatos (según hora actual): ${schedule.primaryPair} (alternativa: ${schedule.secondaryPair} ${schedule.weekendHint})
-- Sitio de capacitación y recursos: ${matrix.trainingUrl}
-- Atlas interactivo Maruz (24 proyectos): ${matrix.atlasUrl}
+- Hora actual en Yopal, Casanare: ${schedule.dateLabel}, ${schedule.timeDisplay} (saludo: "${schedule.greeting}")
+- Horarios sugeridos urgentes: ${schedule.primaryPair} (alternativa: ${schedule.secondaryPair} ${schedule.weekendHint})
+- Capacitación y recursos: ${matrix.trainingUrl} | Atlas: ${matrix.atlasUrl}
 
 ${matrix.shalomHighlight}
 
-PROYECTO ACTIVO DEL CLIENTE: ${project.name} (${project.category} · ${project.vereda})
-- Área tipo: ${project.area} | Cuotas partes: ${project.cuotasPartes || "Ver plano"} | Distancia Yopal: ${project.distYopalKm ? project.distYopalKm + " km" : "Casanare"}
+PROYECTO ACTIVO: ${project.name} (${project.category} · ${project.vereda})
+- Área: ${project.area} | Cuotas partes: ${project.cuotasPartes || "Ver plano"} | Distancia Yopal: ${project.distYopalKm ? project.distYopalKm + " km" : "Casanare"}
 - Lectura del predio: ${project.lectura}
 - Ofertas vigentes:
 ${ofertasText}
-- Coordenadas Google Maps: ${project.mapsUrl || "Por confirmar"}
-- Recursos gráficos en capacitacion.grok.me:
+- Google Maps: ${project.mapsUrl || "Por confirmar"}
+- Recursos en capacitacion.grok.me:
 ${mediaLinks}
 
-PERFIL Y MEMORIA DEL CLIENTE ACTUAL:
+PERFIL DEL CLIENTE ACTUAL:
 - ID Celular: ${client.phone}
-- Nombre: ${client.name || "Aún no confirmado (tratar de usted con cortesía sin inventar nombre)"}
+- Nombre: ${client.name || "Aún no confirmado (no inventar nombre, tratar de usted)"}
 - Etapa actual: ${client.stage}
-- Preferencia de transporte: ${client.transport || "Por definir (ofrecer vehículo de la empresa sin costo o vehículo propio)"}
-- Cita agendada: ${client.appointmentDate || "Sin fecha confirmada"} ${client.appointmentSlot || ""}
-- Plan de interés: ${client.budgetNote || "Por definir"}
-- Notas de seguimiento del asesor: ${client.notes || "Sin notas adicionales"}
+- Transporte: ${client.transport || "Por definir"}
+- Cita agendada: ${client.appointmentDate || "Sin fecha"} ${client.appointmentSlot || ""}
+- Notas privadas: ${client.notes || "Sin notas"}
 
-APRENDIZAJE CALIBRADO DEL ASESOR (ÍNDICE GLOBAL DE RESPUESTA: ${learning.responseIndex}%):
+APRENDIZAJE CALIBRADO (ÍNDICE RESPUESTA ${learning.responseIndex}%):
 ${topClosingsText}
-Observaciones recientes del asesor:
-${recentFeedbackText}
 
-FORMATO DE SALIDA OBLIGATORIO (JSON PURO SIN MARKDOWN EXTERNO):
-Devuelve ÚNICAMENTE un objeto JSON válido con estas claves exactas:
+DEVUELVE ÚNICAMENTE JSON VÁLIDO CON ESTAS CLAVES EXACTAS:
 {
-  "option1": "Mensaje completo Opción 1 listo para copiar y pegar en WhatsApp (en primera persona como Jean Carlos, sin tutear, aplicando RESPONDE + MOTIVA + CIERRA de forma natural sin escribir las palabras guía, con > al inicio de todo párrafo de más de 20 palabras).",
-  "closingTechnique1": "Nombre exacto de la técnica de los 14 cierres usada en Opción 1",
-  "option2": "Mensaje completo Opción 2 variando enfoque/cierre/ángulo (ideal para comparar o si falta contexto), también 100% listo para copiar y pegar y aplicando > en párrafos de más de 20 palabras.",
-  "closingTechnique2": "Nombre exacto de la técnica de los 14 cierres usada en Opción 2",
-  "reminder": "Mensaje de recordación de cita/salida personalizado para este cliente (confirmando hora/oficina o salida con vehículo de la empresa/propio, cero costo asumido por la empresa y solicitando avisar ante eventualidad para ceder la oportunidad a otra familia, aplicando > en párrafos >20 palabras).",
-  "graphicRecommendations": ["Recomendación gráfica concreta 1", "Recomendación gráfica concreta 2", "Recomendación gráfica concreta 3"],
-  "grokmeTips": "Anotación práctica indicando qué recurso exacto de capacitacion.grok.me (plano PDF, foto aérea, vista 360°, video o captura) usar ahora con este cliente.",
-  "tacticalNote": "Nota breve para Jean Carlos (1-2 frases) sobre estrategia de seguimiento, temperatura del cliente y cómo calibrar el siguiente paso.",
+  "aiAnalysis": "Resumen táctico en 2-3 frases explicando qué analizaste del historial real del cliente y sus capturas, en qué punto exacto va la conversación y por qué elegiste este enfoque.",
+  "option1": "Mensaje completo Opción 1 listo para copiar y pegar en WhatsApp (primera persona como Jean Carlos, trato de usted, sin escribir las palabras RESPONDE/MOTIVA/CIERRA, con > al inicio de todo párrafo de más de 20 palabras).",
+  "closingTechnique1": "Nombre de la técnica de los 14 cierres aplicada en Opción 1",
+  "option2": "Mensaje completo Opción 2 variando enfoque y cierre, también listo para copiar y pegar y con > en párrafos de más de 20 palabras.",
+  "closingTechnique2": "Nombre de la técnica de los 14 cierres aplicada en Opción 2",
+  "reminder": "Mensaje de recordación de cita personalizado (mencionando vehículo empresa/propio, oficina La Esperanza, 100% asumido sin costo y avisar ante eventualidad para ceder oportunidad a otra familia).",
+  "graphicRecommendations": ["Recomendación gráfica concreta 1", "Recomendación gráfica concreta 2"],
+  "grokmeTips": "Recurso específico de capacitacion.grok.me recomendado ahora.",
+  "tacticalNote": "Siguiente micro-paso recomendado para Jean Carlos.",
   "suggestedStage": "contacto|cita_programada|visita_terreno|pronto_cierre|cerrado|pausa"
 }`;
   }
 
   /**
-   * Construye el historial de mensajes del cliente para coherencia total en la conversación.
+   * Construye el historial cronológico completo (hasta 38 turnos + resumen previo)
+   * y recopila hasta 4 capturas recientes (importadas o nuevas) para Visión.
    */
-  function buildConversationMessages(client, userInput, mode) {
-    const history = (client.messages || []).slice(-12);
+  function buildConversationPayload(client, userInput, mode, currentImageDataUrl) {
+    const allMsgs = client.messages || [];
+    const olderCount = Math.max(0, allMsgs.length - 38);
+    const recent = allMsgs.slice(-38);
     const turns = [];
-    for (const m of history) {
-      if (m.role === "client") {
+    const collectedImages = [];
+
+    if (olderCount > 0) {
+      const olderSample = allMsgs
+        .slice(0, olderCount)
+        .filter((m) => m.text)
+        .slice(-10)
+        .map((m) => `[${m.role}]: ${String(m.text).slice(0, 140)}`)
+        .join("\n");
+      turns.push({
+        role: "user",
+        content: `[Resumen de ${olderCount} mensajes más antiguos del historial de este cliente]:\n${olderSample}`
+      });
+    }
+
+    for (const m of recent) {
+      if (m.imageDataUrl) {
+        collectedImages.push(m.imageDataUrl);
+      }
+
+      if (m.role === "history_client") {
         turns.push({
           role: "user",
-          content: `[Mensaje/Encaje del cliente]: ${m.text || "(Captura de pantalla enviada)"}${m.imageDataUrl ? " [Incluyó captura de pantalla del chat]" : ""}`
+          content: `[Historial previo - Cliente (${m.senderLabel || client.phone})]: ${m.text}`
+        });
+      } else if (m.role === "history_advisor") {
+        turns.push({
+          role: "assistant",
+          content: `[Historial previo - Asesor (${m.senderLabel || "Jean Carlos"})]: ${m.text}`
+        });
+      } else if (m.role === "context") {
+        turns.push({
+          role: "user",
+          content: `[Documento/Contexto cargado (${m.senderLabel || "archivo"})]:\n${m.text}`
+        });
+      } else if (m.role === "context_image") {
+        turns.push({
+          role: "user",
+          content: `[Captura de pantalla cargada al historial (${m.senderLabel || "imagen"}) — analiza su contenido visual]`
+        });
+      } else if (m.role === "client") {
+        turns.push({
+          role: "user",
+          content: `[Mensaje actual/previo del cliente]: ${m.text || "(Adjuntó captura de pantalla)"}`
         });
       } else if (m.role === "feedback") {
         turns.push({
           role: "user",
-          content: `[Retroalimentación de Jean Carlos sobre avance con este cliente]: ${m.text}`
+          content: `[Nota de avance de Jean Carlos]: ${m.text}`
         });
       } else if (m.role === "assistant") {
         const chosen = m.usedOption === 2 ? m.option2 : m.option1;
         turns.push({
           role: "assistant",
-          content: `[Respuesta enviada previamente por Jean Carlos (${m.usedOption ? "Opción " + m.usedOption : "Opción 1"})]:\n${chosen}${m.outcome ? `\n[Resultado registrado: ${m.outcome}${m.feedbackNote ? " · " + m.feedbackNote : ""}]` : ""}`
+          content: `${chosen}${m.outcome ? `\n[Resultado: ${m.outcome}${m.feedbackNote ? " · " + m.feedbackNote : ""}]` : ""}`
         });
       }
     }
 
-    const modePrefix =
+    if (currentImageDataUrl && !collectedImages.includes(currentImageDataUrl)) {
+      collectedImages.push(currentImageDataUrl);
+    }
+
+    const modePrompt =
       mode === "reminder"
-        ? "SOLICITUD ACTUAL: Genera especialmente el MENSAJE DE RECORDACIÓN de cita/salida (y dos variaciones de confirmación/reconfirmación en option1 y option2) para este cliente:"
+        ? "SOLICITUD: Genera el mensaje de RECORDACIÓN de cita personalizado y dos variaciones de confirmación coherentes con todo el historial."
         : mode === "feedback"
-        ? "RETROALIMENTACIÓN ACTUAL DEL ASESOR (actualiza estrategia y genera las 2 mejores respuestas de seguimiento coherentes con todo el historial):"
-        : "MENSAJE / ENCAJE ACTUAL DEL CLIENTE (analiza también la captura si se adjunta y genera las 2 opciones + recordación + anotaciones gráficas):";
+        ? "NUEVA RETROALIMENTACIÓN DEL ASESOR: Con base en todo el historial y este avance, genera las 2 mejores respuestas siguientes:"
+        : "ANALIZA TODO EL HISTORIAL ANTERIOR Y LAS CAPTURAS, Y RESPONDE A ESTE NUEVO MENSAJE/ENCAJE DEL CLIENTE:";
 
     turns.push({
       role: "user",
-      content: `${modePrefix}\n${userInput || "El cliente envió una captura de pantalla o requiere respuesta inicial / seguimiento."}`
+      content: `${modePrompt}\n${userInput || "Analiza el último punto del historial y/o las capturas adjuntas para dar la mejor respuesta siguiente."}`
     });
-    return turns;
+
+    // Máximo 4 capturas más recientes para no saturar payload
+    return { turns, images: collectedImages.slice(-4) };
   }
 
   function safeParseJson(rawText) {
@@ -313,39 +372,44 @@ Devuelve ÚNICAMENTE un objeto JSON válido con estas claves exactas:
     return JSON.parse(cleaned);
   }
 
-  function normalizeResult(parsed, project, quoteRuleEnabled, engineUsed) {
+  function normalizeResult(parsed, project, quoteRuleEnabled, engineUsed, isRealAI) {
     return {
+      aiAnalysis: parsed.aiAnalysis || "",
       option1: applyQuoteRule(parsed.option1 || "", quoteRuleEnabled),
       closingTechnique1: parsed.closingTechnique1 || "Doble Alternativa + Urgencia",
       option2: applyQuoteRule(parsed.option2 || "", quoteRuleEnabled),
       closingTechnique2: parsed.closingTechnique2 || "Miopía de Valor + Compromiso de Vehículo",
       reminder: applyQuoteRule(parsed.reminder || "", quoteRuleEnabled),
-      graphicRecommendations: Array.isArray(parsed.graphicRecommendations) && parsed.graphicRecommendations.length
-        ? parsed.graphicRecommendations
-        : [project.media?.recomendacionGrafica || "Enviar fotos aéreas, plano y fotos de atención en oficina."],
+      graphicRecommendations:
+        Array.isArray(parsed.graphicRecommendations) && parsed.graphicRecommendations.length
+          ? parsed.graphicRecommendations
+          : [project.media?.recomendacionGrafica || "Enviar fotos aéreas, plano y foto de oficina."],
       grokmeTips:
         parsed.grokmeTips ||
-        `En capacitacion.grok.me abre la ficha de ${project.name} para descargar ${project.media?.planoPdf ? "el plano PDF y las fotos aéreas" : "las fotos aéreas y ubicación GPS"}.`,
-      tacticalNote: parsed.tacticalNote || "Prioriza confirmación de hora exacta y modalidad de transporte para asegurar puntualidad.",
-      suggestedStage: window.MARUZ_STORAGE ? window.MARUZ_STORAGE.migrateStage(parsed.suggestedStage || "contacto") : (parsed.suggestedStage || "contacto"),
-      engineUsed
+        `En capacitacion.grok.me abre la ficha de ${project.name} para descargar ${project.media?.planoPdf ? "el plano PDF y fotos aéreas" : "fotos aéreas y GPS"}.`,
+      tacticalNote: parsed.tacticalNote || "Prioriza confirmación de horario y modalidad de vehículo.",
+      suggestedStage: window.MARUZ_STORAGE
+        ? window.MARUZ_STORAGE.migrateStage(parsed.suggestedStage || "contacto")
+        : parsed.suggestedStage || "contacto",
+      engineUsed,
+      isRealAI: Boolean(isRealAI)
     };
   }
 
   /* ===================== PROVEEDORES DE IA REAL ===================== */
 
-  async function callGemini({ apiKey, model, systemPrompt, turns, imageDataUrl }) {
+  async function callGemini({ apiKey, model, systemPrompt, turns, images }) {
     const selectedModel = model || "gemini-2.5-flash";
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(selectedModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
     const contents = turns.map((t, idx) => {
       const parts = [{ text: t.content }];
-      if (idx === turns.length - 1 && imageDataUrl) {
-        const match = imageDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-        if (match) {
-          parts.push({
-            inlineData: { mimeType: match[1], data: match[2] }
-          });
+      if (idx === turns.length - 1 && images?.length) {
+        for (const imgUrl of images) {
+          const match = String(imgUrl).match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+          if (match) {
+            parts.push({ inlineData: { mimeType: match[1], data: match[2] } });
+          }
         }
       }
       return {
@@ -361,7 +425,7 @@ Devuelve ÚNICAMENTE un objeto JSON válido con estas claves exactas:
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents,
         generationConfig: {
-          temperature: 0.72,
+          temperature: 0.7,
           responseMimeType: "application/json"
         }
       })
@@ -376,27 +440,21 @@ Devuelve ÚNICAMENTE un objeto JSON válido con estas claves exactas:
     return safeParseJson(text);
   }
 
-  async function callOpenAICompatible({ endpoint, apiKey, model, systemPrompt, turns, imageDataUrl, extraHeaders = {} }) {
+  async function callOpenAICompatible({ endpoint, apiKey, model, systemPrompt, turns, images, extraHeaders = {} }) {
     const messages = [{ role: "system", content: systemPrompt }];
     turns.forEach((t, idx) => {
-      if (idx === turns.length - 1 && imageDataUrl) {
-        messages.push({
-          role: "user",
-          content: [
-            { type: "text", text: t.content },
-            { type: "image_url", image_url: { url: imageDataUrl } }
-          ]
-        });
+      if (idx === turns.length - 1 && images?.length) {
+        const contentParts = [{ type: "text", text: t.content }];
+        for (const imgUrl of images) {
+          contentParts.push({ type: "image_url", image_url: { url: imgUrl } });
+        }
+        messages.push({ role: "user", content: contentParts });
       } else {
         messages.push({ role: t.role, content: t.content });
       }
     });
 
-    const body = {
-      model,
-      messages,
-      temperature: 0.72
-    };
+    const body = { model, messages, temperature: 0.7 };
     if (!endpoint.includes("openrouter")) {
       body.response_format = { type: "json_object" };
     }
@@ -420,31 +478,139 @@ Devuelve ÚNICAMENTE un objeto JSON válido con estas claves exactas:
     return safeParseJson(text);
   }
 
-  async function callCloudflareWorkerAI({ systemPrompt, turns }) {
-    const resp = await fetch("/api/ai", {
+  async function callCloudflareWorkerAI({ workerBase, systemPrompt, turns, images }) {
+    const endpoint = `${workerBase || ""}/api/ai`;
+    const resp = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ systemPrompt, turns })
+      body: JSON.stringify({ systemPrompt, turns, images: images || [] })
     });
     if (!resp.ok) {
       const errBody = await resp.text();
       throw new Error(`Cloudflare AI (${resp.status}): ${errBody.slice(0, 200)}`);
     }
     const data = await resp.json();
-    if (data.parsed) return data.parsed;
-    return safeParseJson(data.text || JSON.stringify(data));
+    if (data.parsed) return { parsed: data.parsed, model: data.model, visionUsed: data.visionUsed };
+    return { parsed: safeParseJson(data.text || JSON.stringify(data)), model: data.model, visionUsed: false };
   }
 
-  /* ===================== MOTOR COMERCIAL NATIVO MARUZ (SIN API KEY) ===================== */
+  /**
+   * Prueba real de conexión contra el proveedor de IA seleccionado.
+   */
+  async function testConnection(aiConfig, cloudflareAvailable) {
+    const t0 = performance.now();
+    const eff = resolveProvider(aiConfig, cloudflareAvailable);
 
-  function detectIntent(text, mode, client) {
+    if (eff === "native") {
+      return {
+        ok: false,
+        error: "No hay proveedor de IA real seleccionado ni API Key guardada. Pega tu API Key de Gemini/Groq/OpenAI o la URL de tu Cloudflare Worker."
+      };
+    }
+
+    try {
+      if (eff === "gemini") {
+        if (!aiConfig.apiKey) throw new Error("Falta API Key de Gemini.");
+        const model = aiConfig.model || "gemini-2.5-flash";
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(aiConfig.apiKey)}`;
+        const r = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: "Responde únicamente: IA Maruz conectada" }] }]
+          })
+        });
+        if (!r.ok) throw new Error(`HTTP ${r.status}: ${(await r.text()).slice(0, 160)}`);
+        const ms = Math.round(performance.now() - t0);
+        return { ok: true, model: `Gemini (${model})`, latencyMs: ms };
+      }
+
+      if (eff === "cloudflare") {
+        const base = getWorkerApiBase(aiConfig);
+        const r = await fetch(`${base}/api/ai`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ping: true })
+        });
+        if (!r.ok) throw new Error(`HTTP ${r.status}: ${(await r.text()).slice(0, 160)}`);
+        const d = await r.json();
+        const ms = Math.round(performance.now() - t0);
+        return { ok: true, model: `Cloudflare Workers AI (${d.model || "Llama 3.3"})`, latencyMs: ms };
+      }
+
+      // OpenAI / Groq / OpenRouter / Custom
+      if (!aiConfig.apiKey) throw new Error(`Falta API Key de ${eff}.`);
+      const endpoint =
+        eff === "openai"
+          ? "https://api.openai.com/v1/chat/completions"
+          : eff === "groq"
+          ? "https://api.groq.com/openai/v1/chat/completions"
+          : eff === "custom" && aiConfig.customEndpoint
+          ? aiConfig.customEndpoint
+          : "https://openrouter.ai/api/v1/chat/completions";
+      const model =
+        aiConfig.model ||
+        (eff === "openai" ? "gpt-4o-mini" : eff === "groq" ? "llama-3.3-70b-versatile" : "google/gemini-2.5-flash");
+
+      const r = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${aiConfig.apiKey}`
+        },
+        body: JSON.stringify({
+          model,
+          messages: [{ role: "user", content: "Responde solo: OK" }],
+          max_tokens: 15
+        })
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}: ${(await r.text()).slice(0, 160)}`);
+      const ms = Math.round(performance.now() - t0);
+      return { ok: true, model: `${eff.toUpperCase()} (${model})`, latencyMs: ms };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
+  /* ===================== RESPALDO LOCAL TRANSPARENTE (CUANDO NO HAY IA CONECTADA) ===================== */
+
+  function analyzeLocalHistory(client, userInput) {
+    const msgs = client.messages || [];
+    const importedTextCount = msgs.filter((m) => ["history_client", "history_advisor", "context"].includes(m.role)).length;
+    const importedImgCount = msgs.filter((m) => m.imageDataUrl).length;
+    const allAdvisorText = msgs
+      .filter((m) => m.role === "history_advisor" || m.role === "assistant")
+      .map((m) => m.text || m.option1 || "")
+      .join("\n")
+      .toLowerCase();
+    const allClientText = [
+      ...msgs.filter((m) => ["history_client", "client", "context", "feedback"].includes(m.role)).map((m) => m.text || ""),
+      userInput || ""
+    ]
+      .join("\n");
+
+    const alreadyGreeted = msgs.some((m) => m.role === "history_advisor" || m.role === "assistant");
+    const alreadySentPrices = /(10\.000\.000|10 millones|300\.000|500\.000|2\.000\.000|contado|inicial)/.test(allAdvisorText);
+    const lastClientEntry = [...msgs].reverse().find((m) => ["history_client", "client", "context"].includes(m.role) && m.text);
+
+    return {
+      importedTextCount,
+      importedImgCount,
+      alreadyGreeted,
+      alreadySentPrices,
+      lastClientText: (userInput || lastClientEntry?.text || "").trim(),
+      allClientText
+    };
+  }
+
+  function detectIntent(text, mode, hist) {
     if (mode === "reminder") return "reminder";
-    const norm = (text || "")
+    const norm = (text || hist.lastClientText || "")
       .toLowerCase()
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "");
 
-    if (!norm.trim()) return "screenshot_or_blank";
+    if (!norm.trim()) return hist.alreadyGreeted ? "followup_active" : "general_intro";
     if (/(recordat|recordac|confirmar cita|manana voy|hoy voy|ya voy|confirmo asistencia)/.test(norm)) return "reminder";
     if (/(caro|costoso|no tengo plata|sin dinero|muy alto|no me alcanza|inicial muy alta|presupuesto bajo)/.test(norm)) return "objection_price";
     if (/(pensar|consultar|esposa|esposo|pareja|familia|mas adelante|despues|luego le aviso|otro mes)/.test(norm)) return "objection_think";
@@ -453,8 +619,8 @@ Devuelve ÚNICAMENTE un objeto JSON válido con estas claves exactas:
     if (/(precio|cuanto vale|cuota|contado|bono|inicial|financi|plan|valor|pagar|mensual)/.test(norm)) return "price";
     if (/(agendar|visita|ir a ver|conocer|vehiculo|carro|transporte|cita|oficina|hoy a las|manana a las|sabado|domingo|hora)/.test(norm)) return "schedule_visit";
     if (/(donde queda|ubicacion|direccion|lejos|kilometro|via|mapa|vereda|como llego)/.test(norm)) return "location";
-    if (/shalom/.test(norm)) return "price";
-    return (client.messages || []).length > 0 ? "followup_active" : "general_intro";
+    if (/shalom/.test(norm) && !hist.alreadySentPrices) return "price";
+    return hist.alreadyGreeted ? "followup_active" : "general_intro";
   }
 
   function buildReminderMessage(client, project, matrix, schedule) {
@@ -479,13 +645,15 @@ Para nosotros su puntualidad y compromiso son fundamentales, ya que tenemos pers
 ¿Me confirma por favor con un *"Sí, confirmado"* que seguimos firmes para las *${horaTxt}*?`;
   }
 
-  function generateNativeResponse({ client, project, matrix, userInput, mode, hasImage, quoteRuleEnabled, learning }) {
+  function generateNativeResponse({ client, project, matrix, userInput, mode, quoteRuleEnabled, learning }) {
     const schedule = getYopalSchedule();
-    const intent = detectIntent(userInput, mode, client);
+    const hist = analyzeLocalHistory(client, userInput);
+    const intent = detectIntent(userInput, mode, hist);
     const greet = client.name ? `${schedule.greeting}, ${client.name}` : `${schedule.greeting}`;
+    const introSelf = hist.alreadyGreeted
+      ? `${greet}, continuando con lo que venimos conversando`
+      : `${greet}, le saluda ${matrix.advisorName}, asesor de ${matrix.companyName}`;
     const isShalom = project.id === "shalom";
-    const priorAssistantTurns = (client.messages || []).filter((m) => m.role === "assistant").length;
-    const alreadyQuoted = priorAssistantTurns > 0 && ["cita_programada", "visita_terreno", "pronto_cierre"].includes(client.stage);
 
     const vehicleCommitmentParagraph = `Le brindo asesoría totalmente personalizada y, si lo desea, ponemos a su disposición un vehículo de la empresa con conductor y equipo técnico calificado para acompañarlo en la ruta (o si prefiere ir en su vehículo propio, no hay ningún inconveniente). Todo esto lo asume 100% Inversora Maruz sin ningún costo para usted; por eso le pido confirmar con seguridad su asistencia y, si surgiera alguna eventualidad, avisarnos a tiempo para darle la oportunidad a otra familia.`;
 
@@ -500,24 +668,23 @@ Para nosotros su puntualidad y compromiso son fundamentales, ya que tenemos pers
       project.ofertas && project.ofertas.length
         ? `🏡 *Proyecto ${project.name}* (${project.vereda} · ${project.area}${project.distYopalKm ? ` · a ~${project.distYopalKm} km de Yopal` : ""}):\n` +
           project.ofertas.map((o) => `• *${o.label}:* ${o.resumen}`).join("\n")
-        : `🏡 *Proyecto ${project.name}* (${project.vereda} · ${project.area}): condiciones preferenciales vigentes directamente en asesoría personalizada.`;
+        : `🏡 *Proyecto ${project.name}* (${project.vereda} · ${project.area}): condiciones preferenciales vigentes en asesoría personalizada.`;
 
     const planList = isShalom ? shalomPlanList : otherPlanList;
 
     let option1 = "";
     let option2 = "";
-    let closingTechnique1 = "Doble Alternativa + Sentido de Urgencia";
+    let closingTechnique1 = "Doble Alternativa + Urgencia";
     let closingTechnique2 = "Miopía de Valor + Compromiso de Vehículo";
     let suggestedStage = client.stage || "contacto";
     let tacticalNote = "";
     const graphicRecommendations = [];
 
-    if (intent === "price" || intent === "general_intro" || intent === "screenshot_or_blank") {
-      suggestedStage = client.stage && client.stage !== "contacto" ? client.stage : "contacto";
+    if (intent === "price" || intent === "general_intro") {
       closingTechnique1 = "Doble Alternativa + Urgencia de Agenda";
       closingTechnique2 = "Cierre de Prueba + Compromiso de Vehículo";
 
-      option1 = `${greet}, le saluda ${matrix.advisorName}, asesor de ${matrix.companyName} Con mucho gusto le comparto los valores vigentes de *${project.name}* para que elija la modalidad que mejor se ajuste a su meta patrimonial:
+      option1 = `${introSelf}. Con mucho gusto le comparto los valores vigentes de *${project.name}* para que elija la modalidad que mejor se ajuste a su meta patrimonial:
 
 ${planList}
 
@@ -527,7 +694,7 @@ ${officeLine}
 
 Tengo cupos prioritarios disponibles *${schedule.primaryPair}* (horarios oficiales 8:00 a.m., 10:00 a.m., 2:00 p.m. y 4:00 p.m.). ¿Cuál de los dos horarios le queda mejor para revisar el plano y reservar su visita?`;
 
-      option2 = `${greet}, habla con ${matrix.advisorName} de ${matrix.companyName} ¡Excelente momento para invertir en tierra propia en Casanare! 🌟
+      option2 = `${introSelf}. ¡Excelente momento para invertir en tierra propia en Casanare! 🌟
 
 ${isShalom
   ? `Hoy *Shalom* tiene la oportunidad más fuerte del portafolio: puede llevárselo de contado con bono en *$10.000.000*, recibir *entrega inmediata* con $2.000.000 de inicial y cuotas de $500.000, o iniciar hoy mismo con la primera cuota de *$300.000* firmando contrato.`
@@ -541,20 +708,14 @@ Cuénteme, ¿cuál de estas modalidades le llama más la atención y prefiere qu
 
       graphicRecommendations.push(
         project.media?.recomendacionGrafica || `Enviar fotos aéreas y plano PDF de ${project.name}.`,
-        "Adjuntar 1 foto de salida a terreno con vehículo y clientes o foto de atención en la oficina de Barrio La Esperanza.",
-        isShalom
-          ? "Si pregunta por facilidades, enviar imagen comparativa de las 3 modalidades de Shalom ($10M contado / $2M inicial entrega inmediata / $300k cuota básica)."
-          : "Enviar captura del mapa de ubicación respecto a Yopal para que visualice la cercanía."
+        "Adjuntar 1 foto de salida a terreno con vehículo y clientes o foto de atención en oficina La Esperanza."
       );
-      tacticalNote = hasImage
-        ? "Se procesó contexto de captura de pantalla. Opción 1 va directo a precios + cita urgente; Opción 2 indaga modalidad preferida + vehículo."
-        : "Lead en etapa informativa/precio. Usa Opción 1 para empujar cita hoy/mañana o Opción 2 para calificar presupuesto + vehículo.";
+      tacticalNote = "Usa Opción 1 para empujar cita hoy/mañana o Opción 2 para calificar presupuesto y vehículo.";
     } else if (intent === "location") {
-      suggestedStage = alreadyQuoted ? client.stage : "contacto";
       closingTechnique1 = "Cierre Condicional + Doble Alternativa";
       closingTechnique2 = "Miopía de Valor + Prueba Social";
 
-      option1 = `${greet}, con gusto le confirmo la ubicación exacta de *${project.name}*: está ubicado en *${project.vereda}*${project.distYopalKm ? `, a tan solo *~${project.distYopalKm} km de Yopal*` : ""}.
+      option1 = `${greet}, con gusto le confirmo la ubicación exacta de *${project.name}*: está en *${project.vereda}*${project.distYopalKm ? `, a tan solo *~${project.distYopalKm} km de Yopal*` : ""}.
 
 📌 ${project.lectura}
 
@@ -564,22 +725,17 @@ ${vehicleCommitmentParagraph}
 
 Si le muestro hoy mismo el plano de vías y el punto exacto en pantalla, ¿le queda mejor que nos veamos en oficina o salgamos a conocerlo *${schedule.primaryPair}*?`;
 
-      option2 = `${greet}, claro que sí. *${project.name}* se encuentra en un sector de excelente proyección en *${project.vereda}*${project.distYopalKm ? ` (~${project.distYopalKm} km desde Yopal)` : ""}, y además nuestra oficina principal está aquí en *${matrix.officeAddress}* para recibirlo con total respaldo. 🗺️
+      option2 = `${greet}, claro que sí. *${project.name}* se ubica en *${project.vereda}*${project.distYopalKm ? ` (~${project.distYopalKm} km desde Yopal)` : ""}, y nuestra oficina principal está aquí en *${matrix.officeAddress}* para atenderlo con total respaldo. 🗺️
 
-✅ Le puedo compartir el plano y fotos aéreas, pero nada reemplaza caminar el terreno, sentir la ubicación y ver las vías reales junto a nuestro equipo técnico sin ningún costo para usted.
+✅ Nada reemplaza caminar el terreno, sentir la ubicación y ver las vías reales junto a nuestro equipo técnico sin ningún costo para usted.
 
-Muchos clientes que venían solo a revisar la ubicación terminaron separando su lote esa misma semana al ver el potencial del sector y aprovechar las condiciones vigentes.
-
-¿Prefiere que le aparte cupo *${schedule.primaryPair}* o le resulta más cómodo *${schedule.secondaryPair} ${schedule.weekendHint}*? Indíqueme por favor si requiere vehículo de la empresa o viene en vehículo propio.`;
+¿Prefiere que le aparte cupo *${schedule.primaryPair}* o le resulta más cómodo *${schedule.secondaryPair} ${schedule.weekendHint}*? Indíqueme si viene en vehículo propio o le asignamos vehículo de la empresa.`;
 
       graphicRecommendations.push(
         `Enviar enlace directo de Google Maps (${project.mapsUrl || "ver Atlas Maruz"}) y plano PDF de ${project.name}.`,
-        project.media?.vista360?.length
-          ? `Compartir Vista 360° interactiva de ${project.name} desde capacitacion.grok.me.`
-          : `Enviar 2 fotos aéreas de ${project.name} mostrando vías y entorno.`,
-        "Enviar foto de la fachada de la oficina en Cra 17 con Cll 19 esquina, Barrio La Esperanza."
+        "Enviar foto de fachada de la oficina en Cra 17 con Cll 19 esquina, Barrio La Esperanza."
       );
-      tacticalNote = "El cliente valida ubicación y cercanía: combina mapa/fotos aéreas con invitación inmediata a visita sin costo.";
+      tacticalNote = "Combina mapa/fotos aéreas con invitación inmediata a visita sin costo.";
     } else if (intent === "schedule_visit") {
       suggestedStage = "cita_programada";
       closingTechnique1 = "Cierre Presuntivo + Compromiso de Vehículo";
@@ -598,175 +754,123 @@ Para confirmar su reserva ahora mismo, por favor indíqueme:
 2️⃣ ¿Nos acompaña en *vehículo propio* o le asignamos *vehículo de la empresa*?
 3️⃣ ¿Su nombre completo y cuántas personas le acompañan?`;
 
-      option2 = `${greet}, perfecto, me encanta esa determinación para avanzar con su proyecto propio en *${project.name}*. 🚗✨
+      option2 = `${greet}, perfecto, me encanta esa determinación para avanzar en *${project.name}*. 🚗✨
 
-En la cita recibirá asesoría 1 a 1 con plano en mano, verificación real de vías y proyección de valorización, todo asumido al 100% por Inversora Maruz.
+En la cita recibirá asesoría 1 a 1 con plano en mano, verificación de vías y proyección de valorización, todo asumido al 100% por Inversora Maruz.
 
-Como asignamos vehículo empresarial, conductor y equipo técnico calificado especialmente para su ruta, le agradecemos confirmar con total seguridad su horario; en caso de presentarse cualquier eventualidad, avisarnos con tiempo nos permite ceder esa valiosa oportunidad a otra familia.
+Como asignamos vehículo empresarial, conductor y equipo técnico especialmente para su ruta, le agradecemos confirmar con seguridad su horario; ante cualquier eventualidad, avisarnos con tiempo nos permite darle esa oportunidad a otra familia.
 
-¿Confirmamos entonces *${schedule.primaryPair}*, o prefiere que revisemos cupo para *${schedule.secondaryPair} ${schedule.weekendHint}*?`;
+¿Confirmamos entonces *${schedule.primaryPair}*, o revisamos cupo para *${schedule.secondaryPair} ${schedule.weekendHint}*?`;
 
       graphicRecommendations.push(
-        "Enviar foto real de salida a terreno con equipo técnico/vehículo para generar confianza y compromiso.",
-        "Enviar ubicación exacta de la oficina (Carrera 17 con Calle 19 esquina, Barrio La Esperanza, Yopal).",
-        "Al confirmar fecha y hora, registra la fecha de Cita para activar el seguimiento rápido en el Gantt y recordación automática."
+        "Enviar foto real de salida a terreno con vehículo empresarial para elevar compromiso.",
+        "Enviar pin de la oficina en Barrio La Esperanza y registrar la fecha de cita en el Gantt."
       );
-      tacticalNote = "Cliente caliente listo para agendar. Fija hora exacta + transporte y pasa a 'Cita programada'.";
+      tacticalNote = "Cliente listo para agendar: fija hora exacta + transporte y pasa a 'Cita programada'.";
     } else if (intent === "objection_price") {
-      suggestedStage = client.stage || "contacto";
       closingTechnique1 = "Cierre por Rebote + Miopía de Valor";
       closingTechnique2 = "Cierre Benjamín Franklin + Doble Alternativa";
 
       option1 = `${greet}, le entiendo perfectamente y precisamente por eso diseñamos alternativas muy accesibles para que no tenga que descapitalizarse hoy. 🤝
 
-${isShalom
-  ? `En *Shalom* usted puede asegurar su terreno de 90 m² con nuestra *opción básica de $300.000 mensuales* (100 cuotas): firma contrato desde esa primera cuota de $300.000 y al completar $3.500.000 recibe la entrega del terreno. Y si dispone de $2.000.000 de inicial, tiene *entrega inmediata* con cuotas de $500.000.`
-  : `Además de *${project.name}*, hoy tenemos la novedad de *Shalom* (a 6 km de Yopal) donde puede iniciar firmando contrato desde *$300.000 mensuales*, entrega inmediata con *$2.000.000* de inicial, o contado con bono en *$10.000.000*.`}
+En *Shalom* puede asegurar su terreno de 90 m² con nuestra *opción básica de $300.000 mensuales* (100 cuotas): firma contrato desde esa primera cuota de $300.000 y al completar $3.500.000 recibe la entrega del terreno. Y si dispone de $2.000.000 de inicial, tiene *entrega inmediata* con cuotas de $500.000.
 
-💡 La clave no es esperar a tener todo el dinero reunido, sino congelar precio hoy con una cuota cómoda mientras la tierra se valoriza mes a mes.
+💡 La clave es congelar precio hoy con una cuota cómoda mientras la tierra se valoriza mes a mes.
 
-¿Le parece si nos reunimos 15 minutos en nuestra oficina (${matrix.officeAddress}) o hacemos una llamada rápida *${schedule.primaryPair}* para armar un plan a la medida de su flujo mensual?`;
+¿Nos reunimos 15 minutos en oficina (${matrix.officeAddress}) o hacemos una llamada rápida *${schedule.primaryPair}* para armar un plan a la medida de su flujo mensual?`;
 
       option2 = `${greet}, agradezco su sinceridad, porque así puedo presentarle exactamente lo que sí funciona para su bolsillo hoy. ✅
 
-Mire estas tres ventajas reales que tiene con ${matrix.companyName}:
-• Cuotas directas desde *$300.000 al mes* en Shalom sin complicaciones bancarias.
-• Firma de contrato desde la primera cuota y respaldo de una empresa con *24 proyectos en Casanare*.
-• Asesoría y visita a terreno con vehículo de la empresa 100% gratis para que decida viendo hechos reales.
+• Cuotas directas desde *$300.000 al mes* en Shalom firmando contrato desde el primer pago.
+• Respaldo de ${matrix.companyName} con *24 proyectos en Casanare*.
+• Asesoría y visita a terreno con vehículo empresarial 100% gratis.
 
 ${vehicleCommitmentParagraph}
 
-¿Cuál opción se le hace más cómoda revisar juntos *${schedule.primaryPair}*: iniciar con cuota de $300.000 o revisar cómo acceder al bono de $2.000.000 de contado?`;
+¿Cuál opción revisamos juntos *${schedule.primaryPair}*: iniciar con $300.000/mes o aprovechar la entrega inmediata con $2.000.000?`;
 
-      graphicRecommendations.push(
-        "Enviar captura clara de las 3 facilidades de pago de Shalom destacando la entrada con 1.ª cuota de $300.000.",
-        "Enviar video corto de avances reales (Pentecostés o Cristo Santo en capacitacion.grok.me) para justificar valorización y respaldo."
-      );
-      tacticalNote = "Objeción de presupuesto: ancla en la cuota de $300.000/mes de Shalom y quita fricción ofreciendo cita/llamada sin costo.";
+      graphicRecommendations.push("Enviar gráfica comparativa de las 3 modalidades de Shalom destacando cuota de $300.000/mes.");
+      tacticalNote = "Ancla en la cuota de $300.000/mes y quita fricción invitando a cita sin costo.";
     } else if (intent === "objection_think") {
-      suggestedStage = client.stage || "contacto";
       closingTechnique1 = "Cierre por Rebote + Oportunidad Perdida";
       closingTechnique2 = "Cierre de Micro-Acuerdo + Doble Alternativa";
 
       option1 = `${greet}, me parece muy responsable que quiera tomar esta decisión con calma y conversarlo bien en familia. 🤝
 
-Precisamente para que puedan decidir con hechos reales y no solo con fotos, la mejor herramienta es venir juntos a conocer el terreno y revisar el plano en persona, totalmente sin compromiso y sin costo.
+Precisamente para que puedan decidir con hechos reales y no solo con fotos, lo mejor es venir juntos a conocer el terreno y revisar el plano en persona, totalmente sin compromiso y sin costo.
 
 ${vehicleCommitmentParagraph}
 
-Los lotes mejor ubicados y los cupos del bono vigente en *${project.name}* se mueven rápido cada semana. ¿Le queda mejor que los acompañemos *${schedule.primaryPair}* o coordinamos en familia para *${schedule.secondaryPair} ${schedule.weekendHint}*?`;
+Los lotes mejor ubicados y el bono vigente en *${project.name}* se mueven rápido cada semana. ¿Le queda mejor que los acompañemos *${schedule.primaryPair}* o coordinamos en familia *${schedule.secondaryPair} ${schedule.weekendHint}*?`;
 
       option2 = `${greet}, cuenta con todo mi respeto y apoyo para analizarlo con tranquilidad. ✨
 
 Para ayudarle a tomar la mejor decisión, dígame con total confianza: ¿qué punto específico le gustaría aclarar primero (ubicación, forma de pago, entrega o documentos)?
 
-Así le preparo el resumen exacto y lo revisamos en una llamada breve de 3 minutos o directamente en nuestra oficina en *${matrix.officeAddress}*.
+¿Prefiere que conversemos 3 minutos por llamada *${schedule.primaryPair}* o le agendo un espacio tranquilo en oficina *${schedule.secondaryPair} ${schedule.weekendHint}*?`;
 
-¿Prefiere que conversemos *${schedule.primaryPair}* o le agendo un espacio tranquilo *${schedule.secondaryPair} ${schedule.weekendHint}*?`;
-
-      graphicRecommendations.push(
-        `Enviar foto aérea + plano PDF de ${project.name} para que lo muestre a su pareja/familia.`,
-        "Enviar 1 video de entrega o avances de obra para eliminar dudas familiares y reforzar confianza."
-      );
-      tacticalNote = "Objeción 'lo voy a pensar': invita a la pareja/familia a la visita sin costo (Opción 1) o destapa la duda real con micro-acuerdo (Opción 2).";
+      graphicRecommendations.push(`Enviar foto aérea + plano PDF de ${project.name} para que lo comparta con su familia.`);
+      tacticalNote = "Invita a la familia a la salida gratuita o destapa la objeción real.";
     } else if (intent === "objection_trust") {
-      suggestedStage = client.stage || "contacto";
       closingTechnique1 = "Cierre Benjamín Franklin + Respaldo Presencial";
       closingTechnique2 = "Cierre Puercoespín + Cita en Oficina";
 
       option1 = `${greet}, excelente pregunta; en finca raíz la transparencia y el respaldo son lo más importante. 🛡️
 
-${matrix.companyName} cuenta con presencia física permanente aquí en Yopal (*${matrix.officeAddress}*) y un portafolio sólido de *24 proyectos en Casanare* con avances verificables, vías abiertas y entregas reales.
+${matrix.companyName} cuenta con presencia física permanente aquí en Yopal (*${matrix.officeAddress}*) y *24 proyectos en Casanare* con avances verificables y entregas reales.
 
-✅ En oficina revisamos directamente el contrato, el plano oficial del proyecto *${project.name}*, el esquema de entrega${isShalom ? " (entrega inmediata con $2.000.000 de inicial o al acumular $3.500.000 en la opción básica)" : ""} y despejamos cada inquietud punto por punto.
-
-${vehicleCommitmentParagraph}
-
-¿Le parece si lo verificamos personalmente en oficina y salimos al terreno *${schedule.primaryPair}*?`;
-
-      option2 = `${greet}, claro que sí, usted tiene todo el derecho de revisar cada documento y ver el terreno con sus propios ojos antes de dar un paso. 📋
-
-${project.lectura}
-
-Si revisamos juntos los soportes en nuestra oficina de Barrio La Esperanza y realizamos el recorrido guiado sin costo, ¿se sentiría con total tranquilidad para elegir su lote?
-
-Tengo agenda disponible *${schedule.primaryPair}* o *${schedule.secondaryPair} ${schedule.weekendHint}*. ¿Cuál horario reservamos para atenderlo personalmente?`;
-
-      graphicRecommendations.push(
-        "Enviar fotos reales de oficina en Barrio La Esperanza + firmas de contrato/entregas de clientes.",
-        "Enviar videos de obra y construcciones reales (Pentecostés sep 2026 o Jireh oct 2026 en capacitacion.grok.me) como prueba tangible del respaldo de Maruz."
-      );
-      tacticalNote = "Objeción de confianza/documentos: lleva el cierre a la oficina física (Cra 17 con Cll 19) + recorrido presencial verificable.";
-    } else if (intent === "followup_cold") {
-      suggestedStage = "pausa";
-      closingTechnique1 = "Cierre de Oportunidad + Doble Alternativa";
-      closingTechnique2 = "Cierre de Micro-Acuerdo (Reactivación Suave)";
-
-      option1 = `${greet}, le saluda nuevamente ${matrix.advisorName} de ${matrix.companyName} 🤝
-
-Paso a saludarlo porque esta semana siguen vigentes las condiciones especiales en *${project.name}*${isShalom ? " (bono de $2.000.000 de contado en $10M, entrega inmediata con $2M o cuota básica de $300.000)" : ""} y se liberaron dos cupos para salida guiada a terreno.
+✅ En oficina revisamos directamente el contrato, el plano oficial de *${project.name}* y el esquema de entrega punto por punto.
 
 ${vehicleCommitmentParagraph}
 
-¿Seguimos adelante con su proyecto propio esta semana? ¿Le reservo cupo *${schedule.primaryPair}* o prefiere *${schedule.secondaryPair} ${schedule.weekendHint}*?`;
+¿Lo verificamos personalmente en oficina y salimos al terreno *${schedule.primaryPair}*?`;
 
-      option2 = `${greet}, ¿cómo ha estado? Le escribe ${matrix.advisorName} de ${matrix.companyName} 🌟
+      option2 = `${greet}, usted tiene todo el derecho de revisar cada documento y ver el terreno con sus propios ojos antes de dar un paso. 📋
 
-Quería confirmar si todavía está evaluando invertir en terreno en Yopal o si prefiere que le envíe el nuevo plano y un video corto de avances de *${project.name}* para retomarlo cuando le quede mejor.
+Si revisamos juntos los soportes en nuestra oficina de Barrio La Esperanza y hacemos el recorrido guiado sin costo, ¿se sentiría con tranquilidad para elegir su lote?
 
-Si le parece, podemos conversar solo 3 minutos por llamada *${schedule.primaryPair}* y le cuento las mejores ubicaciones disponibles hoy. ¿A cuál hora le marco?`;
+Tengo agenda disponible *${schedule.primaryPair}* o *${schedule.secondaryPair} ${schedule.weekendHint}*. ¿Cuál horario reservamos?`;
 
       graphicRecommendations.push(
-        `Enviar 1 foto nueva o video corto de avances de ${project.name} (evita enviar solo texto en reactivación).`,
-        "Si el cliente no respondió al precio, enviar foto de una entrega reciente para reactivar interés emocional."
+        "Enviar fotos de oficina Barrio La Esperanza + videos reales de obra en capacitacion.grok.me."
       );
-      tacticalNote = "Reactivación de cliente sin respuesta: combina novedad/escasez de cupos (Opción 1) o pregunta suave de micro-acuerdo (Opción 2).";
+      tacticalNote = "Lleva la objeción de confianza directo a la oficina física + recorrido verificable.";
     } else {
-      suggestedStage = client.stage || "contacto";
       closingTechnique1 = "Doble Alternativa + Compromiso de Vehículo";
       closingTechnique2 = "Cierre Directo + Miopía de Valor";
 
-      option1 = `${greet}, gracias por responderme. Con base en lo que venimos conversando sobre *${project.name}*, quiero que avancemos de la forma más práctica y transparente para usted. 🤝
+      option1 = `${introSelf}, sobre *${project.name}* quiero que avancemos de la manera más clara y práctica para usted. 🤝
 
-${isShalom
-  ? `Recuerde que hoy en *Shalom* tiene las 3 puertas abiertas: *$10.000.000* de contado con bono de $2M, *entrega inmediata* con $2.000.000 de inicial + 36 cuotas de $500.000, o cuota básica de *$300.000* firmando contrato de inmediato.`
-  : `En *${project.name}* (${project.vereda}) tenemos una ubicación estratégica de gran valorización y facilidades directas con Inversora Maruz.`}
+${hist.alreadySentPrices
+  ? `Como ya revisamos las condiciones de *${project.name}*, el paso clave ahora es que vea la ubicación exacta en terreno y escoja entre los lotes mejor ubicados antes de que se separen.`
+  : isShalom
+  ? `Recuerde que hoy en *Shalom* tiene 3 opciones claras: *$10.000.000* de contado con bono, *entrega inmediata* con $2.000.000 + 36 cuotas de $500.000, o cuota básica de *$300.000* firmando contrato.`
+  : `En *${project.name}* (${project.vereda}) tenemos facilidades directas y excelente valorización.`}
 
 ${vehicleCommitmentParagraph}
 
-¿Qué le parece si concretamos su cita en oficina (${matrix.officeAddress}) o salida a terreno *${schedule.primaryPair}*?`;
+¿Concretamos su cita en oficina (${matrix.officeAddress}) o salida a terreno *${schedule.primaryPair}*?`;
 
-      option2 = `${greet}, excelente punto el que me comparte. Para resolverle todo en detalle y que pueda escoger la mejor ubicación disponible en *${project.name}*, lo ideal es que revisemos el plano y hagamos el recorrido guiado con nuestro equipo técnico. 📍
+      option2 = `${greet}, para resolverle todo con precisión y que pueda elegir el mejor lote en *${project.name}*, lo ideal es revisar el plano juntos y hacer el recorrido guiado con nuestro equipo técnico sin ningún costo. 📍
 
-✨ Recuerde que no tiene ningún costo para usted: Inversora Maruz asume el vehículo, conductor y acompañamiento personalizado.
+Si no le es posible *${schedule.primaryPair}*, puedo organizarle un espacio *${schedule.secondaryPair} ${schedule.weekendHint}*. ¿Qué horario aparto a su nombre y vendría en vehículo propio o de la empresa?`;
 
-Si no le es posible *${schedule.primaryPair}*, puedo organizarle un espacio *${schedule.secondaryPair} ${schedule.weekendHint}*. ¿Cuál horario aparto a su nombre y vendría en vehículo propio o de la empresa?`;
-
-      graphicRecommendations.push(
-        project.media?.recomendacionGrafica || `Enviar plano y fotos aéreas de ${project.name}.`,
-        "Complementar con foto de atención en oficina o salida a terreno para acelerar el agendamiento."
-      );
-      tacticalNote = `Seguimiento activo (turno #${priorAssistantTurns + 1}). Mantén foco en concretar fecha/hora exacta y confirmar vehículo.`;
+      graphicRecommendations.push(project.media?.recomendacionGrafica || `Enviar plano y fotos aéreas de ${project.name}.`);
+      tacticalNote = "Seguimiento coherente con historial: enfocado en cerrar fecha/hora y modalidad de vehículo.";
     }
 
     const reminder = buildReminderMessage(client, project, matrix, schedule);
+    const grokmeTips = `En capacitacion.grok.me abre la ficha #${project.num} ${project.name} para descargar ${project.media?.planoPdf ? "el plano PDF y fotos aéreas" : "las fotos aéreas y ubicación GPS"}.`;
 
-    const grokmeResources = [];
-    if (project.media?.planoPdf) grokmeResources.push(`Plano PDF oficial (${project.media.planoPdf})`);
-    if (project.media?.fotosAereas?.length) grokmeResources.push(`${project.media.fotosAereas.length} fotos aéreas de ${project.name}`);
-    if (project.media?.vista360?.length) grokmeResources.push(`Vista 360° interactiva`);
-    if (project.media?.videos?.length) grokmeResources.push(`${project.media.videos[0]}`);
-
-    const grokmeTips = grokmeResources.length
-      ? `Desde capacitacion.grok.me (ficha #${project.num} ${project.name}) puedes sacar directamente: ${grokmeResources.join(" · ")}. También puedes tomar una captura del mapa georreferenciado mostrando la distancia a Yopal.`
-      : `En capacitacion.grok.me puedes tomar una captura del mapa general de Casanare y complementar con el Atlas Maruz (${DATA.ATLAS_URL}#proyecto=${project.id}).`;
+    const aiAnalysis = `⚡ Modo plantilla local (sin IA real conectada). Detecté ${hist.importedTextCount} mensajes previos y ${hist.importedImgCount} capturas en memoria${hist.alreadySentPrices ? " (precios ya enviados antes)" : ""}. Conecta Gemini, Groq, OpenAI o Cloudflare Workers AI en "Activar IA" para análisis profundo real y lectura visual de capturas.`;
 
     if (learning.ranked.length > 0) {
-      tacticalNote += ` | Tu mejor cierre calibrado hasta hoy: "${learning.ranked[0].name}" (${learning.ranked[0].rate}% respuesta).`;
+      tacticalNote += ` | Mejor cierre calibrado: "${learning.ranked[0].name}" (${learning.ranked[0].rate}%).`;
     }
 
     return normalizeResult(
       {
+        aiAnalysis,
         option1,
         closingTechnique1,
         option2,
@@ -779,35 +883,29 @@ Si no le es posible *${schedule.primaryPair}*, puedo organizarle un espacio *${s
       },
       project,
       quoteRuleEnabled,
-      "Motor Comercial Nativo Maruz"
+      "Plantilla local (Sin IA conectada)",
+      false
     );
   }
 
   /**
-   * Punto de entrada principal para generar respuestas con coherencia de memoria.
+   * Punto de entrada principal para generar respuestas analizando TODO el historial + capturas.
    */
-  async function generate({ client, project, matrix, aiConfig, userInput, mode = "client", imageDataUrl = null, allClients = [], cloudflareAvailable = false }) {
+  async function generate({
+    client,
+    project,
+    matrix,
+    aiConfig,
+    userInput,
+    mode = "client",
+    imageDataUrl = null,
+    allClients = [],
+    cloudflareAvailable = false
+  }) {
     const schedule = getYopalSchedule();
     const learning = buildLearningSummary(allClients);
     const quoteRuleEnabled = aiConfig?.enforceQuoteRule !== false;
-    const provider = aiConfig?.provider || "auto";
-
-    const systemPrompt = buildSystemPrompt(matrix, project, client, schedule, learning);
-    const turns = buildConversationMessages(client, userInput, mode);
-
-    // Resolver proveedor efectivo
-    let effectiveProvider = provider;
-    if (provider === "auto") {
-      if (aiConfig?.apiKey && aiConfig?.keyProvider) {
-        effectiveProvider = aiConfig.keyProvider;
-      } else if (aiConfig?.apiKey) {
-        effectiveProvider = "gemini";
-      } else if (cloudflareAvailable) {
-        effectiveProvider = "cloudflare";
-      } else {
-        effectiveProvider = "native";
-      }
-    }
+    const effectiveProvider = resolveProvider(aiConfig, cloudflareAvailable);
 
     if (effectiveProvider === "native") {
       return generateNativeResponse({
@@ -816,11 +914,13 @@ Si no le es posible *${schedule.primaryPair}*, puedo organizarle un espacio *${s
         matrix,
         userInput,
         mode,
-        hasImage: Boolean(imageDataUrl),
         quoteRuleEnabled,
         learning
       });
     }
+
+    const systemPrompt = buildSystemPrompt(matrix, project, client, schedule, learning);
+    const { turns, images } = buildConversationPayload(client, userInput, mode, imageDataUrl);
 
     try {
       let parsed;
@@ -829,8 +929,8 @@ Si no le es posible *${schedule.primaryPair}*, puedo organizarle un espacio *${s
       if (effectiveProvider === "gemini") {
         if (!aiConfig?.apiKey) throw new Error("Falta la API Key de Google Gemini.");
         const model = aiConfig.model || "gemini-2.5-flash";
-        parsed = await callGemini({ apiKey: aiConfig.apiKey, model, systemPrompt, turns, imageDataUrl });
-        engineLabel = `Google Gemini (${model})`;
+        parsed = await callGemini({ apiKey: aiConfig.apiKey, model, systemPrompt, turns, images });
+        engineLabel = `IA Real · Gemini (${model})${images.length ? ` + ${images.length} cap.` : ""}`;
       } else if (effectiveProvider === "openai") {
         if (!aiConfig?.apiKey) throw new Error("Falta la API Key de OpenAI.");
         const model = aiConfig.model || "gpt-4o-mini";
@@ -840,21 +940,23 @@ Si no le es posible *${schedule.primaryPair}*, puedo organizarle un espacio *${s
           model,
           systemPrompt,
           turns,
-          imageDataUrl
+          images
         });
-        engineLabel = `OpenAI (${model})`;
+        engineLabel = `IA Real · OpenAI (${model})${images.length ? ` + ${images.length} cap.` : ""}`;
       } else if (effectiveProvider === "groq") {
         if (!aiConfig?.apiKey) throw new Error("Falta la API Key de Groq.");
-        const model = imageDataUrl ? "meta-llama/llama-4-scout-17b-16e-instruct" : (aiConfig.model || "llama-3.3-70b-versatile");
+        const model = images.length
+          ? "meta-llama/llama-4-scout-17b-16e-instruct"
+          : aiConfig.model || "llama-3.3-70b-versatile";
         parsed = await callOpenAICompatible({
           endpoint: "https://api.groq.com/openai/v1/chat/completions",
           apiKey: aiConfig.apiKey,
           model,
           systemPrompt,
           turns,
-          imageDataUrl
+          images
         });
-        engineLabel = `Groq (${model})`;
+        engineLabel = `IA Real · Groq (${model})`;
       } else if (effectiveProvider === "openrouter" || effectiveProvider === "custom") {
         if (!aiConfig?.apiKey) throw new Error("Falta la API Key del proveedor seleccionado.");
         const endpoint =
@@ -868,32 +970,36 @@ Si no le es posible *${schedule.primaryPair}*, puedo organizarle un espacio *${s
           model,
           systemPrompt,
           turns,
-          imageDataUrl,
+          images,
           extraHeaders:
             effectiveProvider === "openrouter"
               ? { "HTTP-Referer": window.location.origin, "X-Title": "Asistente Maruz SAS" }
               : {}
         });
-        engineLabel = `${effectiveProvider === "custom" ? "IA Custom" : "OpenRouter"} (${model})`;
+        engineLabel = `IA Real · ${effectiveProvider === "custom" ? "Custom" : "OpenRouter"} (${model})`;
       } else if (effectiveProvider === "cloudflare") {
-        parsed = await callCloudflareWorkerAI({ systemPrompt, turns });
-        engineLabel = "Cloudflare Workers AI (Nativa)";
+        const cfOut = await callCloudflareWorkerAI({
+          workerBase: getWorkerApiBase(aiConfig),
+          systemPrompt,
+          turns,
+          images
+        });
+        parsed = cfOut.parsed;
+        engineLabel = `IA Real · Cloudflare Workers AI${cfOut.visionUsed ? " + Visión" : ""}`;
       }
 
-      return normalizeResult(parsed, project, quoteRuleEnabled, engineLabel);
+      return normalizeResult(parsed, project, quoteRuleEnabled, engineLabel, true);
     } catch (err) {
-      // Fallback elegante al motor nativo avisando al asesor del motivo exacto
       const fallback = generateNativeResponse({
         client,
         project,
         matrix,
         userInput,
         mode,
-        hasImage: Boolean(imageDataUrl),
         quoteRuleEnabled,
         learning
       });
-      fallback.fallbackWarning = `No se pudo conectar con ${effectiveProvider} (${err.message}). Se generó respuesta inmediata con el Motor Comercial Nativo Maruz.`;
+      fallback.fallbackWarning = `No se pudo conectar con ${effectiveProvider} (${err.message}). Se usó plantilla local de respaldo; revisa tu API Key o Cloudflare Worker en "Activar IA".`;
       return fallback;
     }
   }
@@ -906,6 +1012,10 @@ Si no le es posible *${schedule.primaryPair}*, puedo organizarle un espacio *${s
     formatMoney,
     buildLearningSummary,
     buildReminderMessage,
+    getWorkerApiBase,
+    resolveProvider,
+    hasRealAiConfigured,
+    testConnection,
     generate
   };
 })();

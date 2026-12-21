@@ -85,27 +85,52 @@ window.MARUZ_ALERTS = (() => {
 
     // 0. NUEVO MENSAJE ENTRANTE DESDE WHATSAPP WEB (PUENTE SOLO LECTURA) -> MÁXIMA PRIORIDAD
     if (client.pendingWaInbound && client.pendingWaInbound.text) {
-      const snippet = String(client.pendingWaInbound.text).trim().slice(0, 140);
+      const inbound = client.pendingWaInbound;
+      const snippet = String(inbound.text).trim().slice(0, 140);
+      const isReady = Boolean(inbound.suggestionReady);
+      const isUnreadSafe = Boolean(inbound.unreadProtected);
+      const badge = isUnreadSafe
+        ? "WA No leído · Listo"
+        : isReady
+        ? "Próximo paso listo"
+        : "Nuevo msg WhatsApp";
+      const tag = isUnreadSafe
+        ? "📲 WhatsApp (No leído protegido) · Próximo paso"
+        : isReady
+        ? "⚡ Nuevo WhatsApp · Próximo paso listo"
+        : "📲 Nuevo WhatsApp · Sugerir respuesta";
+      const question = isReady
+        ? `Nuevo mensaje de ${phoneDisplay} (${projName}): "${snippet}". Ya generé la recomendación de próximo paso lista para copiar y pegar.`
+        : `Llegó mensaje de ${phoneDisplay} (${projName}): "${snippet}". ¿Genero la recomendación de respuesta y siguiente paso para copiar?`;
+
+      const actions = isReady
+        ? [
+            { id: "open_ready_chat", label: "⚡ Abrir sugerencia lista", openChat: true },
+            { id: "mark_resuelto", label: "✅ Marcar Resuelto (Ya envié)", markResolved: true },
+            { id: "regen_wa", label: "🔄 Regenerar IA", suggestWaReply: true }
+          ]
+        : [
+            { id: "suggest_wa", label: "🤖 Generar sugerencia ahora", suggestWaReply: true },
+            { id: "open_wa_chat", label: "💬 Ver chat", openChat: true },
+            { id: "mark_resuelto", label: "✅ Marcar Resuelto", markResolved: true }
+          ];
+
       return {
         level: "critical",
         score: 120,
-        badge: "Nuevo msg WhatsApp",
+        badge,
         colorClass: "urgency-red",
         hoursToAppt,
         hoursSinceUpdate,
         notification: {
-          id: `notif_wa_${client.id}_${client.pendingWaInbound.receivedAt || "new"}`,
+          id: `notif_wa_${client.id}_${inbound.receivedAt || "new"}`,
           clientId: client.id,
           phoneDisplay,
           projName,
           severity: "critical",
-          tag: "📲 Nuevo WhatsApp · Sugerir respuesta",
-          question: `Llegó mensaje de ${phoneDisplay} (${projName}): "${snippet}". ¿Genero la recomendación de respuesta y siguiente paso para copiar?`,
-          quickActions: [
-            { id: "suggest_wa", label: "🤖 Generar sugerencia ahora", suggestWaReply: true },
-            { id: "open_wa_chat", label: "💬 Ver chat", openChat: true },
-            { id: "mark_wa_done", label: "✓ Ya respondí", clearInbound: true, snoozeHours: 4, note: "Mensaje entrante de WhatsApp marcado como atendido." }
-          ]
+          tag,
+          question,
+          quickActions: actions
         }
       };
     }
@@ -119,6 +144,47 @@ window.MARUZ_ALERTS = (() => {
         hoursToAppt,
         hoursSinceUpdate,
         notification: null
+      };
+    }
+
+    // 0.5 RESUELTO (sugerencia ya enviada al cliente): tranquilo durante 24h; si pasa >24h sin respuesta, preguntar avance
+    if (client.stage === "resuelto") {
+      const resolvedMs = Date.parse(client.lastResolvedAt || client.updatedAt || now.toISOString()) || nowMs;
+      const hoursSinceResolved = Math.max(0, (nowMs - resolvedMs) / 3600000);
+      if (hoursSinceResolved < 24) {
+        return {
+          level: "normal",
+          score: 0,
+          badge: "",
+          colorClass: "",
+          hoursToAppt,
+          hoursSinceUpdate,
+          notification: null
+        };
+      }
+      return {
+        level: "urgent",
+        score: 52,
+        badge: "Resuelto · Verificar respuesta",
+        colorClass: "urgency-orange",
+        hoursToAppt,
+        hoursSinceUpdate,
+        notification: isSnoozed
+          ? null
+          : {
+              id: `notif_${client.id}_resuelto_followup`,
+              clientId: client.id,
+              phoneDisplay,
+              projName,
+              severity: "urgent",
+              tag: "✅ Resuelto · Seguimiento 24h",
+              question: `Hace ${Math.round(hoursSinceResolved)}h enviaste la sugerencia a ${phoneDisplay} (${projName}). ¿Ya te respondió o le enviamos seguimiento?`,
+              quickActions: [
+                { id: "agendo_resuelto", label: "Sí, agendó cita 📅", openSchedule: true },
+                { id: "abrir_resuelto", label: "Generar seguimiento 💬", openChat: true },
+                { id: "posponer_resuelto", label: "Esperar hoy", snoozeHours: 18, note: "En espera de respuesta del cliente tras mensaje enviado." }
+              ]
+            }
       };
     }
 

@@ -233,7 +233,62 @@ export default {
       }
     }
 
-    // 3) Sincronización automática de clientes, historial, eliminados y API Key cifrada en Cloudflare KV
+    // 2.5) Transcripción de notas de voz (Cloudflare Workers AI Whisper o Gemini Secret)
+    if (url.pathname === "/api/transcribe" && request.method === "POST") {
+      if (!env.GEMINI_API_KEY && !env.AI) {
+        return jsonResponse({ ok: false, error: "Motor de transcripción en nube no configurado." }, 503);
+      }
+      try {
+        const body = await request.json();
+        const rawB64 = String(body.audioBase64 || "").trim();
+        const mimeType = String(body.mimeType || "audio/ogg").split(";")[0].trim();
+        if (!rawB64) return jsonResponse({ ok: false, error: "audioBase64 requerido" }, 400);
+
+        if (env.GEMINI_API_KEY) {
+          const gemUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+          const gemResp = await fetch(gemUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contents: [
+                {
+                  role: "user",
+                  parts: [
+                    { text: "Transcribe fielmente en español esta nota de voz de WhatsApp de un cliente inmobiliario. Devuelve únicamente el texto transcrito." },
+                    { inlineData: { mimeType, data: rawB64 } }
+                  ]
+                }
+              ],
+              generationConfig: { temperature: 0.1 }
+            })
+          });
+          if (gemResp.ok) {
+            const gemData = await gemResp.json();
+            const transcript = gemData?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
+            if (transcript) {
+              return jsonResponse({ ok: true, transcript, engine: "gemini-server-audio" });
+            }
+          }
+        }
+
+        if (env.AI) {
+          const bin = atob(rawB64);
+          const bytes = new Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          const wOut = await env.AI.run("@cf/openai/whisper", { audio: bytes });
+          const transcript = String(wOut?.text || "").trim();
+          if (transcript) {
+            return jsonResponse({ ok: true, transcript, engine: "@cf/openai/whisper" });
+          }
+        }
+
+        return jsonResponse({ ok: false, error: "No se obtuvo texto del audio." }, 502);
+      } catch (err) {
+        return jsonResponse({ ok: false, error: err.message || "Error transcribiendo audio" }, 500);
+      }
+    }
+
+    // 3) Sincronización automática segura (mezcla PC <-> celular sin pisar cambios ni marcas 'Resuelto')
     if (url.pathname === "/api/sync") {
       if (!env.MARUZ_KV) {
         return jsonResponse(
@@ -264,14 +319,93 @@ export default {
       if (request.method === "PUT") {
         try {
           const payload = await request.json();
-          const record = {
-            updatedAt: payload.updatedAt || new Date().toISOString(),
-            soundEnabled: payload.soundEnabled !== false,
-            deletedClientIds: Array.isArray(payload.deletedClientIds) ? payload.deletedClientIds.slice(-200) : [],
-            clients: Array.isArray(payload.clients) ? payload.clients : [],
-            matrix: payload.matrix || null,
-            encryptedAiConfig: payload.encryptedAiConfig || null
+          const existing = await env.MARUZ_KV.get(kvKey, "json");
+          const incomingUpdatedAt = payload.updatedAt || new Date().toISOString();
+
+          const mergeMsgs = (a = [], b = []) => {
+            const byId = new Map();
+            for (const m of [...a, ...b]) {
+              if (!m || !m.id) continue;
+              const prev = byId.get(m.id);
+              if (!prev) {
+                byId.set(m.id, { ...m });
+              } else {
+                byId.set(m.id, {
+                  ...prev,
+                  ...m,
+                  imageDataUrl: m.imageDataUrl || prev.imageDataUrl || null,
+                  audioUrl: m.audioUrl || prev.audioUrl || "",
+                  resolved: Boolean(m.resolved || prev.resolved),
+                  resolvedAt: m.resolvedAt || prev.resolvedAt || null,
+                  outcome: m.outcome || prev.outcome || null,
+                  usedOption: m.usedOption || prev.usedOption || null
+                });
+              }
+            }
+            return Array.from(byId.values()).sort(
+              (x, y) => (Date.parse(x.createdAt || 0) || 0) - (Date.parse(y.createdAt || 0) || 0)
+            );
           };
+
+          let record;
+          if (existing && Array.isArray(existing.clients)) {
+            const deletedSet = new Set([
+              ...(existing.deletedClientIds || []),
+              ...(Array.isArray(payload.deletedClientIds) ? payload.deletedClientIds : [])
+            ]);
+            const exById = new Map(existing.clients.filter((c) => c?.id).map((c) => [c.id, c]));
+            const inById = new Map((Array.isArray(payload.clients) ? payload.clients : []).filter((c) => c?.id).map((c) => [c.id, c]));
+            const exHasReal = Array.from(exById.values()).some((c) => !c.isDemo);
+            const inHasReal = Array.from(inById.values()).some((c) => !c.isDemo);
+
+            const mergedClients = [];
+            for (const cid of new Set([...inById.keys(), ...exById.keys()])) {
+              if (deletedSet.has(cid)) continue;
+              const exC = exById.get(cid);
+              const inC = inById.get(cid);
+              if (inC && !exC) {
+                if (inC.isDemo && exHasReal) continue;
+                mergedClients.push(inC);
+              } else if (exC && !inC) {
+                if (exC.isDemo && inHasReal) continue;
+                mergedClients.push(exC);
+              } else if (exC && inC) {
+                const inTs = Date.parse(inC.updatedAt || 0) || 0;
+                const exTs = Date.parse(exC.updatedAt || 0) || 0;
+                const winner = inTs >= exTs ? inC : exC;
+                const other = inTs >= exTs ? exC : inC;
+                mergedClients.push({
+                  ...other,
+                  ...winner,
+                  pendingWaInbound: winner.pendingWaInbound !== undefined ? winner.pendingWaInbound : other.pendingWaInbound || null,
+                  lastResolvedAt: winner.lastResolvedAt || other.lastResolvedAt || null,
+                  messages: mergeMsgs(exC.messages, inC.messages)
+                });
+              }
+            }
+
+            record = {
+              updatedAt:
+                (Date.parse(incomingUpdatedAt) || 0) >= (Date.parse(existing.updatedAt || 0) || 0)
+                  ? incomingUpdatedAt
+                  : existing.updatedAt,
+              soundEnabled: payload.soundEnabled ?? existing.soundEnabled ?? true,
+              deletedClientIds: Array.from(deletedSet).slice(-200),
+              clients: mergedClients,
+              matrix: payload.matrix || existing.matrix || null,
+              encryptedAiConfig: payload.encryptedAiConfig || existing.encryptedAiConfig || null
+            };
+          } else {
+            record = {
+              updatedAt: incomingUpdatedAt,
+              soundEnabled: payload.soundEnabled !== false,
+              deletedClientIds: Array.isArray(payload.deletedClientIds) ? payload.deletedClientIds.slice(-200) : [],
+              clients: Array.isArray(payload.clients) ? payload.clients : [],
+              matrix: payload.matrix || null,
+              encryptedAiConfig: payload.encryptedAiConfig || null
+            };
+          }
+
           await env.MARUZ_KV.put(kvKey, JSON.stringify(record));
           return jsonResponse({ ok: true, kvConfigured: true, updatedAt: record.updatedAt });
         } catch (err) {

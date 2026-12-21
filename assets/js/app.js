@@ -416,7 +416,7 @@
     const filtered = appState.clients.filter((c) => {
       const ev = map.get(c.id);
       if (chatFilter === "urgentes" && ev.level === "normal") return false;
-      if (["cita_programada", "visita_terreno", "pronto_cierre"].includes(chatFilter) && c.stage !== chatFilter) {
+      if (["resuelto", "cita_programada", "visita_terreno", "pronto_cierre"].includes(chatFilter) && c.stage !== chatFilter) {
         return false;
       }
       if (!q) return true;
@@ -666,7 +666,7 @@
         const actionsHtml = n.quickActions
           .map(
             (a) =>
-              `<button class="notif-action-btn" type="button" data-notif-action="${escapeHtml(a.id)}" data-client-id="${escapeHtml(n.clientId)}" data-next-stage="${escapeHtml(a.nextStage || "")}" data-snooze="${a.snoozeHours || 0}" data-note="${escapeHtml(a.note || "")}" data-open-chat="${a.openChat ? "1" : ""}" data-open-rem="${a.openReminder ? "1" : ""}" data-open-sched="${a.openSchedule ? "1" : ""}" data-suggest-wa="${a.suggestWaReply ? "1" : ""}" data-clear-inbound="${a.clearInbound ? "1" : ""}">${escapeHtml(a.label)}</button>`
+              `<button class="notif-action-btn" type="button" data-notif-action="${escapeHtml(a.id)}" data-client-id="${escapeHtml(n.clientId)}" data-next-stage="${escapeHtml(a.nextStage || "")}" data-snooze="${a.snoozeHours || 0}" data-note="${escapeHtml(a.note || "")}" data-open-chat="${a.openChat ? "1" : ""}" data-open-rem="${a.openReminder ? "1" : ""}" data-open-sched="${a.openSchedule ? "1" : ""}" data-suggest-wa="${a.suggestWaReply ? "1" : ""}" data-clear-inbound="${a.clearInbound ? "1" : ""}" data-mark-resolved="${a.markResolved ? "1" : ""}">${escapeHtml(a.label)}</button>`
           )
           .join("");
 
@@ -716,6 +716,123 @@
     updateAiPill();
   }
 
+  /* ==================== AUDIO EN CHAT Y ETAPA RESUELTO ==================== */
+
+  function resolveAudioSrc(rawUrl) {
+    if (!rawUrl) return "";
+    if (rawUrl.startsWith("data:") || /^https?:\/\//i.test(rawUrl)) return rawUrl;
+    if (rawUrl.startsWith("/api/bridge/audio/")) {
+      const base = cloudHealth.platform === "local-bridge" ? cloudHealth.baseUrl || "" : localBridgeUrl;
+      return `${base}${rawUrl}`;
+    }
+    return rawUrl;
+  }
+
+  function renderAudioPlayerHtml(m) {
+    if (!m.audioUrl && !m.audioDataUrl && !m.isAudio) return "";
+    const src = resolveAudioSrc(m.audioUrl || m.audioDataUrl || "");
+    const hasTranscript = String(m.text || "").includes("[Audio transcrito]");
+    const canTranscribe = Boolean(m.audioDataUrl || m.audioUrl);
+    return `<div class="audio-bubble-box">
+      ${src ? `<audio controls preload="none" src="${escapeHtml(src)}"></audio>` : `<div class="hint">🎙️ Audio disponible en el PC del puente local.</div>`}
+      <div class="audio-bubble-meta">
+        <span class="hint">${m.audioEngine ? `🎙️ ${escapeHtml(m.audioEngine)}` : "🎙️ Nota de voz"}</span>
+        ${canTranscribe ? `<button class="btn-transcribe-audio" type="button" data-transcribe-msg="${escapeHtml(m.id)}">${hasTranscript ? "🔄 Re-transcribir" : "📝 Transcribir audio"}</button>` : ""}
+      </div>
+    </div>`;
+  }
+
+  function markClientResolved(clientId, msgId = null) {
+    const client = getClientById(clientId);
+    if (!client) return;
+    const nowIso = new Date().toISOString();
+    const msgs = client.messages || [];
+
+    // Marcar la sugerencia específica (o la última sugerencia del asistente) como enviada/resuelta
+    const targetMsg = msgId
+      ? msgs.find((m) => m.id === msgId && m.role === "assistant")
+      : [...msgs].reverse().find((m) => m.role === "assistant");
+    if (targetMsg) {
+      targetMsg.resolved = true;
+      targetMsg.resolvedAt = nowIso;
+    }
+
+    client.stage = "resuelto";
+    client.lastResolvedAt = nowIso;
+    client.pendingWaInbound = null;
+    client.alertSnoozedUntil = null;
+    client.updatedAt = nowIso;
+
+    const alreadyLogged = msgs.length && msgs[msgs.length - 1].role === "feedback" && String(msgs[msgs.length - 1].text || "").includes("Resuelto:");
+    if (!alreadyLogged) {
+      msgs.push({
+        id: `msg_${Date.now()}_res`,
+        role: "feedback",
+        text: "✅ Resuelto: sugerencia enviada al cliente en WhatsApp.",
+        createdAt: nowIso
+      });
+    }
+
+    persist();
+    renderAllMainViews();
+    if (openChatClientId === client.id) renderChatView();
+    showToast(`✅ ${STORAGE.formatPhoneDisplay(client.phone)} marcado como Resuelto (sugerencia enviada).`);
+  }
+
+  async function transcribeMessageAudio(clientId, msgId, triggerBtn = null) {
+    const client = getClientById(clientId);
+    if (!client) return;
+    const msg = (client.messages || []).find((m) => m.id === msgId);
+    if (!msg) return;
+
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "⏳ Transcribiendo...";
+    }
+    try {
+      let dataUrl = msg.audioDataUrl || "";
+      if (!dataUrl && msg.audioUrl) {
+        const resp = await fetch(resolveAudioSrc(msg.audioUrl));
+        if (resp.ok) {
+          const blob = await resp.blob();
+          dataUrl = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ""));
+            reader.onerror = reject;
+            reader.readAsDataURL(blob);
+          });
+        }
+      }
+      const bridgeBase = cloudHealth.platform === "local-bridge" ? cloudHealth.baseUrl || "" : null;
+      const res = await ENGINE.transcribeAudio({
+        audioDataUrl: dataUrl,
+        mimeType: msg.audioMime || "audio/ogg",
+        aiConfig,
+        bridgeBase,
+        cloudflareAvailable: cloudHealth.ai
+      });
+      if (res.ok && res.transcript) {
+        msg.text = `🎙️ [Audio transcrito]: ${res.transcript}`;
+        msg.audioEngine = res.engine || msg.audioEngine;
+        if (res.audioUrl && !msg.audioUrl) msg.audioUrl = res.audioUrl;
+        client.updatedAt = new Date().toISOString();
+        persist();
+        renderChatView();
+        renderAllMainViews();
+        showToast(`🎙️ Audio transcrito (${res.engine}).`);
+      } else {
+        showToast(res.error || "No se pudo transcribir el audio todavía.");
+      }
+    } catch (err) {
+      showToast(`Error transcribiendo audio: ${err.message}`);
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = "📝 Transcribir audio";
+      }
+    }
+  }
+
   /* ==================== VISTA CHAT PANTALLA COMPLETA ==================== */
 
   function renderChatView() {
@@ -755,7 +872,7 @@
     if (!msgs.length && !isGenerating) {
       msgContainer.innerHTML = `<div class="chat-system-pill">
         🔒 Memoria iniciada para <strong>${escapeHtml(STORAGE.formatPhoneDisplay(client.phone))}</strong> (${escapeHtml(proj.name)}).<br/>
-        Sube un archivo <code>.txt</code>, <code>.zip</code>, <code>.rar</code> o capturas con <b>📎</b> para cargar el historial sin responder aún, o escribe directamente para recibir tus opciones.
+        Sube un archivo <code>.txt</code>, <code>.zip</code>, <code>.rar</code>, audios de voz o capturas con <b>📎</b> para cargar el historial sin responder aún, o escribe directamente para recibir tus opciones.
       </div>`;
       return;
     }
@@ -773,6 +890,7 @@
               <span>${escapeHtml(formatWaListTime(m.createdAt))}</span>
             </div>
             <div class="bubble-text">${escapeHtml(m.text)}</div>
+            ${renderAudioPlayerHtml(m)}
           </article>`;
         }
 
@@ -783,6 +901,7 @@
               <span>${escapeHtml(formatWaListTime(m.createdAt))}</span>
             </div>
             <div class="bubble-text">${escapeHtml(m.text)}</div>
+            ${renderAudioPlayerHtml(m)}
           </article>`;
         }
 
@@ -794,6 +913,7 @@
             </div>
             ${m.text ? `<div class="bubble-text">${escapeHtml(m.text)}</div>` : ""}
             ${m.imageDataUrl ? `<img class="bubble-img" src="${m.imageDataUrl}" data-lightbox="${m.imageDataUrl}" alt="Captura de contexto" />` : m.hadImage ? `<div class="hint">[Captura previa en memoria]</div>` : ""}
+            ${renderAudioPlayerHtml(m)}
           </article>`;
         }
 
@@ -801,11 +921,12 @@
           const isFb = m.role === "feedback";
           return `<article class="bubble-out ${isFb ? "is-feedback" : ""}">
             <div class="bubble-label">
-              <span>${isFb ? "🧠 Registro de avance" : "📩 Cliente / Encaje"}</span>
+              <span>${isFb ? "🧠 Registro de avance" : m.isAudio ? "🎙️ Audio del cliente" : "📩 Cliente / Encaje"}</span>
               <span>${escapeHtml(formatWaListTime(m.createdAt))}</span>
             </div>
             ${m.text ? `<div class="bubble-text">${escapeHtml(m.text)}</div>` : ""}
             ${m.imageDataUrl ? `<img class="bubble-img" src="${m.imageDataUrl}" data-lightbox="${m.imageDataUrl}" alt="Captura de chat" />` : m.hadImage ? `<div class="hint">[Captura previa]</div>` : ""}
+            ${renderAudioPlayerHtml(m)}
           </article>`;
         }
 
@@ -818,8 +939,8 @@
 
         const analysisHtml = m.aiAnalysis
           ? `<div class="ai-analysis-box ${m.isRealAI ? "" : "is-template"}">
-              <strong>${m.isRealAI ? "🧠 Análisis IA:" : "⚡ Modo sin IA:"}</strong> ${escapeHtml(m.aiAnalysis)}
-              ${!m.isRealAI ? ` <button type="button" data-open-ai-from-bubble="1" style="border:none;background:#d97706;color:#fff;border-radius:999px;padding:2px 8px;font-size:0.68rem;font-weight:700;cursor:pointer;margin-left:4px;">Activar IA real</button>` : ""}
+              <strong>${m.isRealAI ? "🧠 Análisis IA:" : m.autoGenerated ? "⚡ Próximo paso automático:" : "⚡ Modo local:"}</strong> ${escapeHtml(m.aiAnalysis)}
+              ${!m.isRealAI && !m.autoGenerated ? ` <button type="button" data-open-ai-from-bubble="1" style="border:none;background:#d97706;color:#fff;border-radius:999px;padding:2px 8px;font-size:0.68rem;font-weight:700;cursor:pointer;margin-left:4px;">Activar IA real</button>` : ""}
             </div>`
           : "";
 
@@ -865,8 +986,9 @@
           if (proj.mapsUrl) links.push(`<a class="resource-chip" href="${escapeHtml(proj.mapsUrl)}" target="_blank" rel="noopener">📍 GPS</a>`);
           links.push(`<a class="resource-chip" href="${escapeHtml(DATA.GROKME_BASE)}" target="_blank" rel="noopener">🎓 grok.me</a>`);
 
+          const grokTipText = Array.isArray(m.grokmeTips) ? m.grokmeTips.join(" · ") : m.grokmeTips || "";
           bodyHtml = `<ul style="margin:0 0 8px;padding-left:18px;font-size:0.8rem;color:var(--ink-soft);">${recs}</ul>
-            <div class="status-box ok" style="margin-bottom:8px;font-size:0.76rem;"><strong>📌 capacitacion.grok.me:</strong> ${escapeHtml(m.grokmeTips || "")}</div>
+            <div class="status-box ok" style="margin-bottom:8px;font-size:0.76rem;"><strong>📌 capacitacion.grok.me:</strong> ${escapeHtml(grokTipText)}</div>
             ${m.tacticalNote ? `<div class="hint" style="margin-bottom:8px;"><strong>🎯 Nota:</strong> ${escapeHtml(m.tacticalNote)}</div>` : ""}
             <div class="resource-chips">${links.join("")}</div>`;
         }
@@ -881,6 +1003,7 @@
         ];
 
         return `<article class="bubble-in" data-msg-id="${escapeHtml(m.id)}">
+          ${m.resolved ? `<div class="resolved-banner"><span>✅ Resuelto · Sugerencia marcada como enviada al cliente</span><span>${escapeHtml(formatWaListTime(m.resolvedAt))}</span></div>` : ""}
           ${m.fallbackWarning ? `<div style="background:#fef3c7;color:#92400e;font-size:0.73rem;padding:6px 10px;">⚠️ ${escapeHtml(m.fallbackWarning)}</div>` : ""}
           <div class="bubble-in-tabs">
             <button class="btab ${activeBTab === "opt1" ? "active" : ""}" data-btab="opt1" data-msg-id="${escapeHtml(m.id)}" type="button">Opción 1${m.usedOption === 1 ? " ✓" : ""}</button>
@@ -891,6 +1014,7 @@
           <div class="bubble-in-body">${bodyHtml}</div>
           <div class="bubble-copy-bar">
             <button class="btn-copy-main" data-copy-msg="${escapeHtml(m.id)}" data-copy-opt="${copyOptNum}" type="button">${copyLabel}</button>
+            <button class="btn-resolve-main ${m.resolved ? "is-resolved" : ""}" data-resolve-msg="${escapeHtml(m.id)}" type="button">${m.resolved ? "✅ Resuelto" : "✅ Marcar Resuelto"}</button>
             <a class="btn-wa-send" href="${escapeHtml(waDirectHref)}" target="_blank" rel="noopener">WA ↗</a>
           </div>
           <div class="bubble-outcomes">
@@ -1196,20 +1320,33 @@
     const client = getClientById(openChatClientId);
     if (!client) return;
 
-    const docFiles = files.filter((f) => /\.(txt|zip|rar|md|csv|log|json)$/i.test(f.name) || f.type.startsWith("text/"));
+    const docOrAudioFiles = files.filter(
+      (f) =>
+        /\.(txt|zip|rar|md|csv|log|json|ogg|opus|mp3|wav|m4a|aac|webm)$/i.test(f.name) ||
+        f.type.startsWith("text/") ||
+        f.type.startsWith("audio/")
+    );
     const imgFiles = files.filter((f) => f.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name));
 
-    // Documentos (.txt, .zip, .rar) siempre se importan al historial SIN responder automáticamente
-    if (docFiles.length > 0) {
-      showToast("📂 Procesando archivo(s) e historial...");
+    // Documentos (.txt, .zip, .rar) y audios se importan al historial (y los audios intentan transcribirse)
+    if (docOrAudioFiles.length > 0) {
+      showToast("📂 Procesando archivo(s) / audios...");
+      const prevLen = (client.messages || []).length;
       const result = await importContextIntoClient(client, files, "");
       persist();
       renderChatView();
       renderAllMainViews();
+
+      // Auto-transcribir notas de voz recién adjuntadas si hay puente PC / Whisper / Gemini
+      const newlyAddedAudios = (client.messages || []).slice(prevLen).filter((m) => m.isAudio && m.audioDataUrl);
+      for (const audMsg of newlyAddedAudios) {
+        await transcribeMessageAudio(client.id, audMsg.id);
+      }
+
       if (result.warnings.length) {
         showToast(result.warnings[0]);
       } else {
-        showToast(`📚 Historial cargado (${result.addedTextMsgs} msgs, ${result.addedImgs} cap.) sin responder.`);
+        showToast(`📚 Historial cargado (${result.addedTextMsgs} msgs, ${result.addedImgs} cap., ${newlyAddedAudios.length} audios).`);
       }
       return;
     }
@@ -1466,11 +1603,13 @@
       const st = await stResp.json();
       const qr = qrResp.ok ? await qrResp.json() : {};
 
+      const statsLine = `Mensajes: <strong>${st.messagesSynced || 0}</strong> · Sugerencias auto: <strong>${st.autoSuggestionsGenerated || 0}</strong> · Audios transcritos: <strong>${st.audiosTranscribed || 0}</strong> · No leídos protegidos: <strong>${st.unreadProtectedCount || 0}</strong> · Whisper local: <strong>${st.whisperAvailable ? "ON" : "Opcional"}</strong> · Nube PC↔Cel: <strong>${st.cloudMirrorConfigured ? "ON" : "Local PC"}</strong>`;
+
       if (st.status === "connected") {
         statusBox.className = "status-box ok";
-        statusBox.innerHTML = `<strong>🟢 WhatsApp Web conectado (Solo lectura)</strong> · Chrome aislado CDP <code>${st.cdpPort}</code> · Mensajes correlacionados: <strong>${st.messagesSynced || 0}</strong>${st.lastScanAt ? ` · Último escaneo: ${escapeHtml(formatWaListTime(st.lastScanAt))}` : ""}.`;
+        statusBox.innerHTML = `<strong>🟢 WhatsApp Web conectado (Solo lectura)</strong> · CDP <code>${st.cdpPort}</code> · ${statsLine}${st.lastScanAt ? ` · Último escaneo: ${escapeHtml(formatWaListTime(st.lastScanAt))}` : ""}.`;
         qrBox.innerHTML = `<strong style="color:var(--wa-green-dark);font-size:0.95rem;">✅ Sesión WhatsApp Business activa</strong>
-          <div class="hint">El puente está observando novedades en modo solo lectura (sin responder en WhatsApp) y enviando alertas a tu campanita de Notificaciones.</div>`;
+          <div class="hint">Escanea chats leídos completos + audios, genera próximo paso inmediato y respeta intactos los chats sin leer y llamadas.</div>`;
       } else if (st.status === "awaiting_qr" && qr.qrDataUrl) {
         statusBox.className = "status-box";
         statusBox.innerHTML = `<strong>🟡 Esperando escaneo de QR oficial</strong> · ${escapeHtml(st.detail || "")}`;
@@ -1487,7 +1626,7 @@
         statusBox.innerHTML = `<strong>⚠️ Aviso del puente:</strong> ${escapeHtml(st.detail || "Revisa la consola del puente.")}`;
       } else {
         statusBox.className = "status-box ok";
-        statusBox.innerHTML = `<strong>✅ Puente local SQLite conectado</strong> · ${escapeHtml(st.detail || "Listo para iniciar Chrome aislado y mostrar el QR oficial.")}`;
+        statusBox.innerHTML = `<strong>✅ Puente local SQLite conectado</strong> · ${statsLine}`;
         qrBox.innerHTML = `<strong>Listo para vincular WhatsApp Web</strong><div class="hint">Pulsa <strong>▶️ Iniciar Chrome (QR)</strong> para cargar el QR oficial aquí mismo.</div>`;
       }
 
@@ -1770,6 +1909,11 @@
       .toLowerCase()
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "");
+
+    if (/(resuelto|ya envie|enviado|ya mande|listo enviado)/.test(norm)) {
+      markClientResolved(client.id);
+      return;
+    }
 
     const nowIso = new Date().toISOString();
     client.messages.push({
@@ -2070,6 +2214,11 @@
       const client = getClientById(longPressClientId);
       if (!client) return;
       const nextStage = btn.dataset.lpStage;
+      if (nextStage === "resuelto") {
+        closeSheet("sheetLongPress");
+        markClientResolved(client.id);
+        return;
+      }
       const nowIso = new Date().toISOString();
       client.stage = nextStage;
       if (nextStage === "cita_programada" && !client.scheduledAt) client.scheduledAt = nowIso;
@@ -2146,6 +2295,10 @@
       const client = getClientById(act.dataset.clientId);
       if (!client) return;
 
+      if (act.dataset.markResolved === "1") {
+        markClientResolved(client.id);
+        return;
+      }
       if (act.dataset.suggestWa === "1") {
         const inboundText = client.pendingWaInbound?.text || null;
         client.pendingWaInbound = null;
@@ -2175,6 +2328,10 @@
       }
       if (act.dataset.nextStage) {
         client.stage = act.dataset.nextStage;
+        if (client.stage === "resuelto") {
+          client.lastResolvedAt = nowIso;
+          client.pendingWaInbound = null;
+        }
         if (["visita_terreno", "pronto_cierre"].includes(client.stage) && !client.visitedAt) {
           client.visitedAt = nowIso;
         }
@@ -2228,6 +2385,10 @@
       client.appointmentDate = $("ciApptDate").value;
       client.appointmentSlot = $("ciApptSlot").value;
       client.notes = $("ciNotes").value.trim();
+      if (client.stage === "resuelto") {
+        client.lastResolvedAt = nowIso;
+        client.pendingWaInbound = null;
+      }
       if (client.appointmentDate && client.stage === "contacto") client.stage = "cita_programada";
       if (client.appointmentDate && !client.scheduledAt) client.scheduledAt = nowIso;
       if (["visita_terreno", "pronto_cierre"].includes(client.stage) && !client.visitedAt) client.visitedAt = nowIso;
@@ -2309,6 +2470,18 @@
       const client = getClientById(openChatClientId);
       if (!client) return;
 
+      const transcribeBtn = e.target.closest("[data-transcribe-msg]");
+      if (transcribeBtn) {
+        await transcribeMessageAudio(client.id, transcribeBtn.dataset.transcribeMsg, transcribeBtn);
+        return;
+      }
+
+      const resolveBtn = e.target.closest("[data-resolve-msg]");
+      if (resolveBtn) {
+        markClientResolved(client.id, resolveBtn.dataset.resolveMsg);
+        return;
+      }
+
       const tabBtn = e.target.closest("[data-btab]");
       if (tabBtn) {
         bubbleTabState[tabBtn.dataset.msgId] = tabBtn.dataset.btab;
@@ -2348,7 +2521,7 @@
         const val = outBtn.dataset.setOutcome;
         msg.outcome = msg.outcome === val ? null : val;
         const nowIso = new Date().toISOString();
-        if (val === "agendo" && client.stage === "contacto") {
+        if (val === "agendo" && (client.stage === "contacto" || client.stage === "resuelto")) {
           client.stage = "cita_programada";
           client.scheduledAt = client.scheduledAt || nowIso;
         }

@@ -9,9 +9,11 @@
 
 window.MARUZ_IMPORTER = (() => {
   const MAX_IMAGES_PER_IMPORT = 8;
+  const MAX_AUDIOS_PER_IMPORT = 6;
   const MAX_MESSAGES_PER_IMPORT = 150;
 
   const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
+  const AUDIO_EXT_RE = /\.(ogg|opus|mp3|wav|m4a|aac|webm)$/i;
   const TEXT_EXT_RE = /\.(txt|md|csv|log|json)$/i;
 
   function decodeBytesToText(bytes) {
@@ -29,6 +31,25 @@ window.MARUZ_IMPORTER = (() => {
     if (lower.endsWith(".webp")) return "image/webp";
     if (lower.endsWith(".gif")) return "image/gif";
     return "image/jpeg";
+  }
+
+  function audioMimeFromName(name) {
+    const lower = String(name || "").toLowerCase();
+    if (lower.endsWith(".mp3")) return "audio/mpeg";
+    if (lower.endsWith(".wav")) return "audio/wav";
+    if (lower.endsWith(".m4a")) return "audio/mp4";
+    if (lower.endsWith(".aac")) return "audio/aac";
+    if (lower.endsWith(".webm")) return "audio/webm";
+    return "audio/ogg";
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("No se pudo leer el archivo de audio."));
+      reader.readAsDataURL(blob);
+    });
   }
 
   /* ==================== PARSER DE EXPORTACIÓN DE WHATSAPP ==================== */
@@ -392,6 +413,7 @@ window.MARUZ_IMPORTER = (() => {
     let detectedClientName = "";
     let fullTextCorpus = "";
     let imageCount = 0;
+    let audioCount = 0;
 
     async function handleTextPayload(text, sourceName) {
       const parsed = parseWhatsAppText(text, advisorName, sourceName);
@@ -422,6 +444,27 @@ window.MARUZ_IMPORTER = (() => {
       });
     }
 
+    async function handleAudioBlob(blob, sourceName) {
+      if (audioCount >= MAX_AUDIOS_PER_IMPORT) {
+        warnings.push(`Se importaron los primeros ${MAX_AUDIOS_PER_IMPORT} audios para mantener la app rápida.`);
+        return;
+      }
+      const mime = blob.type && blob.type.startsWith("audio/") ? blob.type : audioMimeFromName(sourceName);
+      const dataUrl = await blobToDataUrl(blob);
+      audioCount++;
+      allMessages.push({
+        id: `imp_aud_${Date.now()}_${audioCount}_${Math.random().toString(36).slice(2, 5)}`,
+        role: "history_client",
+        senderLabel: sourceName,
+        text: `🎙️ Nota de voz adjunta (${sourceName}) — toca 'Transcribir' o escúchala aquí.`,
+        isAudio: true,
+        audioDataUrl: dataUrl,
+        audioMime: mime,
+        importedFrom: sourceName,
+        createdAt: new Date().toISOString()
+      });
+    }
+
     for (const file of files) {
       const name = file.name || "archivo";
       const lower = name.toLowerCase();
@@ -430,15 +473,18 @@ window.MARUZ_IMPORTER = (() => {
         if (file.type.startsWith("image/") || IMAGE_EXT_RE.test(lower)) {
           await handleImageBlob(file, name);
           processedNames.push(name);
+        } else if (file.type.startsWith("audio/") || AUDIO_EXT_RE.test(lower)) {
+          await handleAudioBlob(file, name);
+          processedNames.push(name);
         } else if (lower.endsWith(".zip")) {
           const buf = await file.arrayBuffer();
           const entries = await extractZip(buf);
           if (!entries.length) {
-            warnings.push(`El archivo ${name} no contenía .txt ni imágenes compatibles.`);
+            warnings.push(`El archivo ${name} no contenía .txt, imágenes ni audios compatibles.`);
           } else {
-            // Procesa primero los .txt para mantener contexto textual antes de imágenes
             const txtEntries = entries.filter((e) => TEXT_EXT_RE.test(e.name));
             const imgEntries = entries.filter((e) => IMAGE_EXT_RE.test(e.name));
+            const audEntries = entries.filter((e) => AUDIO_EXT_RE.test(e.name));
             for (const entry of txtEntries) {
               await handleTextPayload(decodeBytesToText(entry.bytes), `${name}/${entry.name}`);
             }
@@ -446,16 +492,23 @@ window.MARUZ_IMPORTER = (() => {
               const blob = new Blob([entry.bytes], { type: mimeFromName(entry.name) });
               await handleImageBlob(blob, entry.name);
             }
-            processedNames.push(`${name} (${txtEntries.length} txt, ${Math.min(imgEntries.length, MAX_IMAGES_PER_IMPORT)} img)`);
+            for (const entry of audEntries.slice(-MAX_AUDIOS_PER_IMPORT)) {
+              const blob = new Blob([entry.bytes], { type: audioMimeFromName(entry.name) });
+              await handleAudioBlob(blob, entry.name);
+            }
+            processedNames.push(
+              `${name} (${txtEntries.length} txt, ${Math.min(imgEntries.length, MAX_IMAGES_PER_IMPORT)} img, ${Math.min(audEntries.length, MAX_AUDIOS_PER_IMPORT)} audio)`
+            );
           }
         } else if (lower.endsWith(".rar")) {
           const buf = await file.arrayBuffer();
           const entries = await extractRar(buf);
           if (!entries.length) {
-            warnings.push(`El archivo ${name} no contenía .txt ni imágenes compatibles.`);
+            warnings.push(`El archivo ${name} no contenía .txt, imágenes ni audios compatibles.`);
           } else {
             const txtEntries = entries.filter((e) => TEXT_EXT_RE.test(e.name));
             const imgEntries = entries.filter((e) => IMAGE_EXT_RE.test(e.name));
+            const audEntries = entries.filter((e) => AUDIO_EXT_RE.test(e.name));
             for (const entry of txtEntries) {
               await handleTextPayload(decodeBytesToText(entry.bytes), `${name}/${entry.name}`);
             }
@@ -463,14 +516,20 @@ window.MARUZ_IMPORTER = (() => {
               const blob = new Blob([entry.bytes], { type: mimeFromName(entry.name) });
               await handleImageBlob(blob, entry.name);
             }
-            processedNames.push(`${name} (${txtEntries.length} txt, ${Math.min(imgEntries.length, MAX_IMAGES_PER_IMPORT)} img)`);
+            for (const entry of audEntries.slice(-MAX_AUDIOS_PER_IMPORT)) {
+              const blob = new Blob([entry.bytes], { type: audioMimeFromName(entry.name) });
+              await handleAudioBlob(blob, entry.name);
+            }
+            processedNames.push(
+              `${name} (${txtEntries.length} txt, ${Math.min(imgEntries.length, MAX_IMAGES_PER_IMPORT)} img, ${Math.min(audEntries.length, MAX_AUDIOS_PER_IMPORT)} audio)`
+            );
           }
         } else if (file.type.startsWith("text/") || TEXT_EXT_RE.test(lower)) {
           const buf = await file.arrayBuffer();
           await handleTextPayload(decodeBytesToText(new Uint8Array(buf)), name);
           processedNames.push(name);
         } else {
-          warnings.push(`Formato no soportado (${name}). Usa capturas, .txt, .zip o .rar.`);
+          warnings.push(`Formato no soportado (${name}). Usa capturas, audios, .txt, .zip o .rar.`);
         }
       } catch (err) {
         warnings.push(`${name}: ${err.message}`);
@@ -488,6 +547,7 @@ window.MARUZ_IMPORTER = (() => {
       detectedClientName,
       detectedProjectId: detectedProject ? detectedProject.id : null,
       imageCount,
+      audioCount,
       textMessageCount: allMessages.filter((m) => m.role !== "context_image").length
     };
   }

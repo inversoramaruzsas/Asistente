@@ -2056,3 +2056,94 @@ a {
   max-height: 82dvh;
   border-radius: 10px;
 }
+
+/* Reproductor y transcriptor de notas de voz dentro del chat */
+.audio-bubble-box {
+  margin-top: 7px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  background: rgba(11, 20, 26, 0.05);
+  border: 1px solid rgba(11, 20, 26, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.audio-bubble-box audio {
+  width: 100%;
+  height: 34px;
+  border-radius: 999px;
+}
+
+.audio-bubble-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.btn-transcribe-audio {
+  border: 1px solid rgba(2, 132, 199, 0.35);
+  background: #e0f2fe;
+  color: #0369a1;
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-transcribe-audio:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+/* Botón y estado Resuelto en burbujas de sugerencia */
+.btn-resolve-main {
+  border: 1px solid rgba(5, 150, 105, 0.45);
+  background: #ecfdf5;
+  color: #047857;
+  border-radius: 10px;
+  padding: 8px 10px;
+  font-size: 0.76rem;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-resolve-main.is-resolved {
+  background: #059669;
+  color: #ffffff;
+  border-color: #059669;
+}
+
+.resolved-banner {
+  background: #ecfdf5;
+  color: #065f46;
+  border-bottom: 1px solid rgba(5, 150, 105, 0.22);
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 5px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.bridge-guard-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.guard-pill {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #ecfdf5;
+  color: #065f46;
+  border: 1px solid rgba(5, 150, 105, 0.28);
+}
+

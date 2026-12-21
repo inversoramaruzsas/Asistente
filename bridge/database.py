@@ -92,9 +92,13 @@ def _merge_messages(existing_msgs: List[Dict[str, Any]], incoming_msgs: List[Dic
         else:
             merged = {**prev, **m}
             merged["imageDataUrl"] = m.get("imageDataUrl") or prev.get("imageDataUrl")
+            merged["audioUrl"] = m.get("audioUrl") or prev.get("audioUrl")
+            merged["audioDataUrl"] = m.get("audioDataUrl") or prev.get("audioDataUrl")
             merged["outcome"] = m.get("outcome") or prev.get("outcome")
             merged["usedOption"] = m.get("usedOption") or prev.get("usedOption")
             merged["feedbackNote"] = m.get("feedbackNote") or prev.get("feedbackNote") or ""
+            merged["resolved"] = bool(m.get("resolved") or prev.get("resolved"))
+            merged["resolvedAt"] = m.get("resolvedAt") or prev.get("resolvedAt")
             by_id[mid] = merged
     return sorted(by_id.values(), key=lambda x: str(x.get("createdAt") or ""))
 
@@ -108,7 +112,6 @@ def save_room_state(room_key: str, payload: Dict[str, Any], merge_existing: bool
             deleted_set = set(existing.get("deletedClientIds") or []) | set(payload.get("deletedClientIds") or [])
             ex_by_id = {c["id"]: c for c in (existing.get("clients") or []) if isinstance(c, dict) and c.get("id")}
             in_by_id = {c["id"]: c for c in (payload.get("clients") or []) if isinstance(c, dict) and c.get("id")}
-            # Si un cliente existe en el payload entrante con fecha reciente, quitarlo de tombstones solo si no fue borrado ahora
             in_deleted = set(payload.get("deletedClientIds") or [])
             ex_has_real = any(not c.get("isDemo") for c in ex_by_id.values())
             in_has_real = any(not c.get("isDemo") for c in in_by_id.values())
@@ -137,6 +140,7 @@ def save_room_state(room_key: str, payload: Dict[str, Any], merge_existing: bool
                     merged["pendingWaInbound"] = (
                         winner["pendingWaInbound"] if "pendingWaInbound" in winner else other.get("pendingWaInbound")
                     )
+                    merged["lastResolvedAt"] = winner.get("lastResolvedAt") or other.get("lastResolvedAt")
                     merged["messages"] = _merge_messages(ex_c.get("messages") or [], in_c.get("messages") or [])
                     merged_clients.append(merged)
 
@@ -200,27 +204,31 @@ def correlate_whatsapp_message(
     message_text: str,
     contact_name: str = "",
     direction: str = "inbound",
-    history_messages: Optional[List[Dict[str, str]]] = None,
+    history_messages: Optional[List[Dict[str, Any]]] = None,
+    audio_meta: Optional[Dict[str, Any]] = None,
+    unread_protected: bool = False,
+    auto_suggest: bool = True,
 ) -> Dict[str, Any]:
     """
-    Registra un mensaje observado desde WhatsApp Web en SQLite y lo correlaciona
-    directamente dentro del estado de Asistente Maruz (sin duplicar mensajes).
-    Si es entrante (inbound), marca pendingWaInbound para que suene la campanita
-    en Notificaciones y genere recomendación de respuesta.
+    Registra un mensaje o conversación completa observada desde WhatsApp Web en SQLite,
+    soporta audios con reproducción + transcripción, respeta la etapa 'resuelto' y genera
+    DE INMEDIATO el próximo paso sugerido dentro del app.
     """
     clean_text = (message_text or "").strip()
+    if not clean_text and audio_meta:
+        clean_text = (audio_meta.get("transcript") or "").strip() or "🎙️ Nota de voz recibida (lista para escuchar)"
     if not clean_text:
         return {"inserted": False, "reason": "empty"}
 
     phone_id = normalize_phone_id(raw_phone_or_title)
     if len(phone_id) < 7:
-        # Si WhatsApp solo muestra nombre guardado y no el número en el título, creamos un ID estable
         slug = re.sub(r"[^a-z0-9]+", "", (contact_name or raw_phone_or_title).lower())[:14]
         if not slug:
             return {"inserted": False, "reason": "no_identifier"}
         phone_id = f"wa_{slug}"
 
-    event_hash = f"{phone_id}|{direction}|{clean_text[:180].lower()}"
+    audio_sig = (audio_meta or {}).get("filename", "")
+    event_hash = f"{phone_id}|{direction}|{clean_text[:180].lower()}|{audio_sig}"
     now_iso = _utc_now_iso()
 
     with _LOCK:
@@ -244,7 +252,6 @@ def correlate_whatsapp_message(
         finally:
             conn.close()
 
-        # Correlaciona con el estado del app en sync_rooms
         state = get_room_state(room_key) or {
             "updatedAt": now_iso,
             "soundEnabled": True,
@@ -272,13 +279,13 @@ def correlate_whatsapp_message(
                 "createdAt": now_iso,
                 "scheduledAt": None,
                 "visitedAt": None,
+                "lastResolvedAt": None,
                 "updatedAt": now_iso,
                 "alertSnoozedUntil": None,
                 "pendingWaInbound": None,
                 "messages": [],
             }
             clients.insert(0, client)
-            # Si había sido eliminado previamente, quitar tombstone
             state["deletedClientIds"] = [d for d in state.get("deletedClientIds", []) if d != phone_id]
         else:
             if contact_name and not client.get("name") and not re.match(r"^\+?\d[\d\s-]+$", contact_name):
@@ -286,52 +293,84 @@ def correlate_whatsapp_message(
 
         existing_msgs = client.setdefault("messages", [])
         existing_sigs = {
-            f"{m.get('role')}|{str(m.get('text') or '').strip()[:140].lower()}"
-            for m in existing_msgs[-40:]
+            f"{m.get('role')}|{str(m.get('text') or '').strip()[:140].lower()}|{m.get('audioUrl') or ''}"
+            for m in existing_msgs[-80:]
         }
 
-        # Si se proporcionó historial visible de la conversación, añadirlo primero sin duplicar
+        # Añadir historial completo visible (texto + notas de voz) en orden cronológico sin duplicar
         if history_messages:
-            for idx, hm in enumerate(history_messages[-20:]):
+            base_ms = int(datetime.now().timestamp() * 1000) - len(history_messages) * 10
+            for idx, hm in enumerate(history_messages[-55:]):
                 h_text = (hm.get("text") or "").strip()
+                h_audio_url = hm.get("audioUrl") or ""
+                if not h_text and h_audio_url:
+                    h_text = "🎙️ Nota de voz (lista para escuchar)"
                 if not h_text:
                     continue
                 h_role = "history_advisor" if hm.get("direction") == "outbound" else "history_client"
-                sig = f"{h_role}|{h_text[:140].lower()}"
+                sig = f"{h_role}|{h_text[:140].lower()}|{h_audio_url}"
                 if sig in existing_sigs:
                     continue
                 existing_sigs.add(sig)
-                existing_msgs.append(
-                    {
-                        "id": f"wabr_h_{int(datetime.now().timestamp() * 1000)}_{idx}",
-                        "role": h_role,
-                        "senderLabel": "Tú (WhatsApp)" if h_role == "history_advisor" else (contact_name or phone_id),
-                        "text": h_text,
-                        "importedFrom": "WhatsApp Web",
-                        "createdAt": now_iso,
-                    }
-                )
+                entry: Dict[str, Any] = {
+                    "id": f"wabr_h_{base_ms + idx}_{idx}",
+                    "role": h_role,
+                    "senderLabel": "Tú (WhatsApp)" if h_role == "history_advisor" else (contact_name or phone_id),
+                    "text": h_text,
+                    "importedFrom": "WhatsApp Web",
+                    "createdAt": hm.get("createdAt") or now_iso,
+                }
+                if h_audio_url or hm.get("isAudio"):
+                    entry["isAudio"] = True
+                    entry["audioUrl"] = h_audio_url
+                    entry["audioMime"] = hm.get("audioMime") or "audio/ogg"
+                    entry["audioEngine"] = hm.get("audioEngine") or ""
+                existing_msgs.append(entry)
 
         # Añadir el mensaje nuevo principal
         msg_role = "history_advisor" if direction == "outbound" else "client"
-        main_sig = f"{msg_role}|{clean_text[:140].lower()}"
+        main_audio_url = (audio_meta or {}).get("audioUrl", "")
+        main_sig = f"{msg_role}|{clean_text[:140].lower()}|{main_audio_url}"
         if main_sig not in existing_sigs:
-            existing_msgs.append(
-                {
-                    "id": f"wabr_{int(datetime.now().timestamp() * 1000)}",
-                    "role": msg_role,
-                    "senderLabel": "Tú (WhatsApp)" if msg_role == "history_advisor" else (contact_name or phone_id),
-                    "text": clean_text,
-                    "importedFrom": "WhatsApp Web",
-                    "createdAt": now_iso,
-                }
-            )
+            main_entry: Dict[str, Any] = {
+                "id": f"wabr_{int(datetime.now().timestamp() * 1000)}",
+                "role": msg_role,
+                "senderLabel": "Tú (WhatsApp)" if msg_role == "history_advisor" else (contact_name or phone_id),
+                "text": clean_text,
+                "importedFrom": "WhatsApp Web (No leído protegido)" if unread_protected else "WhatsApp Web",
+                "createdAt": now_iso,
+            }
+            if audio_meta:
+                main_entry["isAudio"] = True
+                main_entry["audioUrl"] = main_audio_url
+                main_entry["audioMime"] = audio_meta.get("mimeType") or "audio/ogg"
+                main_entry["audioEngine"] = audio_meta.get("engine") or ""
+            existing_msgs.append(main_entry)
 
+        auto_suggested = False
         if direction == "inbound":
+            # Si estaba en 'resuelto' y el cliente volvió a escribir, reactivamos para atender el nuevo mensaje
+            if client.get("stage") == "resuelto":
+                client["stage"] = "contacto"
+
+            # Generar de inmediato el próximo paso dentro del app (si está habilitado)
+            if auto_suggest and config.AUTO_GENERATE_NEXT_STEP:
+                try:
+                    import auto_suggester
+                    suggestion_msg = auto_suggester.generate_next_step(client)
+                    suggestion_msg["sourceEventHash"] = event_hash
+                    existing_msgs.append(suggestion_msg)
+                    auto_suggested = True
+                except Exception:
+                    auto_suggested = False
+
             client["pendingWaInbound"] = {
                 "text": clean_text,
                 "receivedAt": now_iso,
                 "contactName": contact_name or client.get("name") or phone_id,
+                "unreadProtected": bool(unread_protected),
+                "suggestionReady": auto_suggested,
+                "hasAudio": bool(audio_meta),
             }
             client["alertSnoozedUntil"] = None
 
@@ -340,4 +379,10 @@ def correlate_whatsapp_message(
         state["updatedAt"] = now_iso
         save_room_state(room_key, state, merge_existing=False)
 
-        return {"inserted": True, "phoneId": phone_id, "updatedAt": now_iso}
+        return {
+            "inserted": True,
+            "phoneId": phone_id,
+            "updatedAt": now_iso,
+            "autoSuggested": auto_suggested,
+            "unreadProtected": bool(unread_protected),
+        }

@@ -55,6 +55,7 @@
           <div id="chatsFilterChips" class="wa-filter-chips" role="tablist">
             <button class="wa-chip active" data-filter="all" type="button">Todos</button>
             <button class="wa-chip urgent-chip" data-filter="urgentes" type="button">🔥 Urgentes</button>
+            <button class="wa-chip" data-filter="resuelto" type="button">✅ Resueltos</button>
             <button class="wa-chip" data-filter="cita_programada" type="button">📅 Citas</button>
             <button class="wa-chip" data-filter="visita_terreno" type="button">🚗 Terreno</button>
             <button class="wa-chip" data-filter="pronto_cierre" type="button">🏆 Pronto cierre</button>
@@ -70,6 +71,7 @@
           <div id="ganttKpis" class="gantt-kpis"></div>
           <div id="ganttFilterChips" class="wa-filter-chips">
             <button class="wa-chip active" data-gfilter="all" type="button">Todos</button>
+            <button class="wa-chip" data-gfilter="resuelto" type="button">✅ Resueltos</button>
             <button class="wa-chip" data-gfilter="cita_programada" type="button">📅 Citas</button>
             <button class="wa-chip" data-gfilter="visita_terreno" type="button">🚗 Visita terreno</button>
             <button class="wa-chip" data-gfilter="pronto_cierre" type="button">🔥 Prontos cierre</button>
@@ -83,6 +85,7 @@
         </div>
 
         <div class="gantt-legend">
+          <span class="legend-item"><span class="legend-swatch" style="background:#059669"></span>Resuelto (enviado)</span>
           <span class="legend-item"><span class="legend-swatch" style="background:#d97706"></span>Cita programada</span>
           <span class="legend-item"><span class="legend-swatch" style="background:#0284c7"></span>Visita a terreno</span>
           <span class="legend-item"><span class="legend-swatch" style="background:#15803d"></span>Pronto cierre</span>
@@ -196,11 +199,11 @@
 
         <div class="composer-row">
           <div class="composer-pill">
-            <label class="attach-btn" for="inputChatScreenshot" title="Subir capturas, .txt, .zip o .rar">
+            <label class="attach-btn" for="inputChatScreenshot" title="Subir capturas, audios de voz, .txt, .zip o .rar">
               📎
-              <input id="inputChatScreenshot" type="file" multiple accept="image/*,.txt,.zip,.rar,.md,.csv" style="display:none;" />
+              <input id="inputChatScreenshot" type="file" multiple accept="image/*,audio/*,.ogg,.opus,.mp3,.wav,.m4a,.webm,.txt,.zip,.rar,.md,.csv" style="display:none;" />
             </label>
-            <textarea id="inputChatComposer" rows="1" placeholder="Escribe o pega captura..."></textarea>
+            <textarea id="inputChatComposer" rows="1" placeholder="Escribe, pega captura o adjunta audio..."></textarea>
           </div>
           <button id="btnChatSend" class="send-fab" type="button" aria-label="Enviar">➤</button>
         </div>
@@ -240,9 +243,9 @@
           <div class="field">
             <label>Cargar historial / contexto previo (NO responde automáticamente)</label>
             <label class="file-drop-btn" for="inputNewLeadFiles">
-              <span>📂 Subir capturas, .txt, .zip o .rar</span>
-              <span class="hint">Procesa exportaciones de WhatsApp y construye el historial del cliente</span>
-              <input id="inputNewLeadFiles" type="file" multiple accept="image/*,.txt,.zip,.rar,.md,.csv" style="display:none;" />
+              <span>📂 Subir capturas, audios, .txt, .zip o .rar</span>
+              <span class="hint">Procesa exportaciones de WhatsApp, notas de voz y capturas del cliente</span>
+              <input id="inputNewLeadFiles" type="file" multiple accept="image/*,audio/*,.ogg,.opus,.mp3,.wav,.m4a,.webm,.txt,.zip,.rar,.md,.csv" style="display:none;" />
             </label>
             <div id="stagedLeadFilesList" class="staged-files-list"></div>
           </div>
@@ -399,6 +402,13 @@
       <div class="sheet-body">
         <div id="waBridgeStatusBox" class="status-box">
           Verificando puente local en http://127.0.0.1:8765...
+        </div>
+
+        <div class="bridge-guard-pills">
+          <span class="guard-pill">🚫 No abre chats sin leer</span>
+          <span class="guard-pill">📵 No contesta llamadas</span>
+          <span class="guard-pill">🎙️ Audios + Transcripción</span>
+          <span class="guard-pill">⚡ Próximo paso inmediato</span>
         </div>
 
         <div id="waBridgeQrBox" class="qr-stage-box">

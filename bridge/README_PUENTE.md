@@ -1,24 +1,37 @@
-# Puente Local Asistente Maruz (Windows 11)
+# Puente Local Windows 11 · Asistente Maruz S.A.S.
 
-Este módulo local acompaña a **Asistente Maruz** con dos funciones simultáneas:
+Este puente corre en tu PC Windows 11 con la misma arquitectura de perfil aislado de `auto_responder_finca_raiz`, pero completamente separado para evitar conflictos:
 
-1. **Base de datos SQLite compartida (`asistente_maruz.db`) en `http://127.0.0.1:8765`:**
-   - Todos los navegadores de tu PC (Chrome, Edge, Brave, Opera) y la versión de GitHub Pages en el mismo PC sincronizan automáticamente **clientes, historiales, embudo Gantt y tu API Key cifrada (AES-GCM)**.
-2. **Chrome aislado en puerto CDP `9335` (`asistente_chrome_profile`) para WhatsApp Web oficial (SOLO LECTURA):**
-   - Totalmente independiente de `auto_responder_finca_raiz` (que usa CDP `9333` y lock `59333`).
-   - Muestra el **QR oficial de `https://web.whatsapp.com`** directamente dentro de Asistente Maruz (*Menú `⋮` → Conectar WhatsApp Web (QR)*).
-   - Mientras la sesión esté activa, observa en **modo solo lectura** (nunca envía mensajes automáticamente en WhatsApp), correlaciona cada novedad por número de celular dentro de Asistente Maruz y dispara alertas en **Notificaciones** con sugerencias listas para copiar.
+- **Puerto servidor local + SQLite:** `http://127.0.0.1:8765`
+- **Puerto Chrome CDP dedicado:** `9335` (tu bot Meta usa `9333`)
+- **Candado instancia única:** `59335` (tu bot Meta usa `59333` / `59334`)
+- **Perfil Chrome aislado:** `bridge\asistente_chrome_profile`
+- **Base de datos SQLite:** `bridge\asistente_maruz.db`
+- **Caché de notas de voz:** `bridge\audio_cache\`
 
-## Inicio rápido en Windows 11
-1. Descarga o haz `git pull` del repositorio `inversoramaruzsas/Asistente`.
-2. Ejecuta doble clic en `bridge\iniciar_puente.bat`.
-3. Se abrirá automáticamente `http://127.0.0.1:8765` (o abre `https://inversoramaruzsas.github.io/Asistente/` en el mismo PC: detectará el puente local solo).
-4. En el menú **`⋮` → `📱 Conectar WhatsApp Web (QR)`**, pulsa **Iniciar Chrome Puente** y escanea el QR oficial desde *WhatsApp Business → Dispositivos vinculados*.
+## Reglas estrictas del puente
+1. **Solo lectura en WhatsApp Web:** jamás escribe ni envía mensajes en WhatsApp Business.
+2. **NO abre chats sin leer:** si una fila en WhatsApp Web tiene badge de no leído, el puente NO hace clic en ella (la deja intacta como no leída) y únicamente registra la vista previa lateral.
+3. **NO contesta llamadas:** si entra una llamada o videollamada en WhatsApp Business, la ignora sin tocar ningún botón.
+4. **Escaneo completo + Audios + Próximo paso inmediato:** en los últimos chats ya leídos, entra, escanea la conversación completa, extrae notas de voz (para escucharlas y transcribirlas dentro del app) y genera de inmediato la recomendación lista para copiar y pegar.
+5. **Etapa `Resuelto` sincronizada:** cuando tú (desde el PC o desde otro dispositivo en la app en línea) marcas un chat como **Resuelto**, el sistema sabe que esa sugerencia ya fue enviada al cliente y no la repite.
 
-## Sincronización opcional con tu celular (Cloudflare KV)
-Crea un archivo `bridge\.env` (nunca se sube a Git) con:
-```env
-CLOUDFLARE_WORKER_URL=https://asistente-maruz.tu-subdominio.workers.dev
-MARUZ_SYNC_ROOM=maruz-jeancarlos-principal
+## Instalación rápida (Windows 11)
+
+```bat
+pip install -r bridge\requirements.txt
+:: Opcional para transcribir audios 100% offline en español sin API Key:
+pip install faster-whisper
 ```
-Así cada mensaje capturado por el puente en tu PC también aparecerá en tu celular Android.
+
+Si deseas que el puente en tu PC sincronice en línea con tu celular u otros dispositivos (sin necesidad de escanear WhatsApp en el celular), crea `bridge\.env` con la URL de tu Cloudflare Worker:
+
+```env
+CLOUDFLARE_WORKER_URL=https://asistente-maruz.tu-usuario.workers.dev
+```
+
+*(Si ya tienes `GEMINI_API_KEY` en `auto_responder_finca_raiz\.env`, el puente la lee en modo solo lectura automáticamente sin modificar ese archivo.)*
+
+## Arranque
+
+Haz doble clic en `bridge\iniciar_puente.bat` y luego abre la app en tu navegador (GitHub Pages o `http://127.0.0.1:8765`).

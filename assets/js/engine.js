@@ -222,10 +222,10 @@ window.MARUZ_ENGINE = (() => {
     return `${matrix.masterRules}
 
 INSTRUCCIÓN CRÍTICA DE ANÁLISIS REAL Y COHERENCIA:
-- Analiza CADA mensaje del historial importado (.txt/.zip/.rar), las notas de avance y TODAS las capturas de pantalla adjuntas antes de redactar.
+- Analiza CADA mensaje del historial importado (.txt/.zip/.rar), las notas de voz transcritas ([Audio transcrito]), las notas de avance y TODAS las capturas de pantalla adjuntas antes de redactar.
 - NUNCA respondas con una plantilla genérica: adapta el mensaje al detalle específico que preguntó u objetó este cliente.
-- Si en el historial importado ya saludaste al cliente o ya le compartiste los precios, NO vuelvas a presentarte como si fuera primer contacto ni repitas la tabla entera innecesariamente; continúa la conversación de forma natural y coherente desde el último punto hablado.
-- Si hay capturas de pantalla, extrae explícitamente lo que dijo el cliente en ellas y menciónalo en "aiAnalysis".
+- Si una sugerencia previa está marcada como [RESUELTO — YA ENVIADA AL CLIENTE] o si en el historial ya saludaste o compartiste precios, NO repitas ese saludo ni la tabla entera; continúa coherentemente con el siguiente paso.
+- Si hay capturas de pantalla o audios transcritos, extrae explícitamente lo que dijo el cliente en ellos y menciónalo en "aiAnalysis".
 
 DATOS OPERATIVOS ACTUALES:
 - Asesor: ${matrix.advisorName} (${matrix.companyName})
@@ -248,7 +248,7 @@ ${mediaLinks}
 PERFIL DEL CLIENTE ACTUAL:
 - ID Celular: ${client.phone}
 - Nombre: ${client.name || "Aún no confirmado (no inventar nombre, tratar de usted)"}
-- Etapa actual: ${client.stage}
+- Etapa actual: ${client.stage}${client.lastResolvedAt ? ` (última sugerencia enviada/resuelta: ${client.lastResolvedAt})` : ""}
 - Transporte: ${client.transport || "Por definir"}
 - Cita agendada: ${client.appointmentDate || "Sin fecha"} ${client.appointmentSlot || ""}
 - Notas privadas: ${client.notes || "Sin notas"}
@@ -258,7 +258,7 @@ ${topClosingsText}
 
 DEVUELVE ÚNICAMENTE JSON VÁLIDO CON ESTAS CLAVES EXACTAS:
 {
-  "aiAnalysis": "Resumen táctico en 2-3 frases explicando qué analizaste del historial real del cliente y sus capturas, en qué punto exacto va la conversación y por qué elegiste este enfoque.",
+  "aiAnalysis": "Resumen táctico en 2-3 frases explicando qué analizaste del historial real del cliente, sus audios y capturas, en qué punto exacto va la conversación y por qué elegiste este enfoque.",
   "option1": "Mensaje completo Opción 1 listo para copiar y pegar en WhatsApp (primera persona como Jean Carlos, trato de usted, sin escribir las palabras RESPONDE/MOTIVA/CIERRA, con > al inicio de todo párrafo de más de 20 palabras).",
   "closingTechnique1": "Nombre de la técnica de los 14 cierres aplicada en Opción 1",
   "option2": "Mensaje completo Opción 2 variando enfoque y cierre, también listo para copiar y pegar y con > en párrafos de más de 20 palabras.",
@@ -267,7 +267,7 @@ DEVUELVE ÚNICAMENTE JSON VÁLIDO CON ESTAS CLAVES EXACTAS:
   "graphicRecommendations": ["Recomendación gráfica concreta 1", "Recomendación gráfica concreta 2"],
   "grokmeTips": "Recurso específico de capacitacion.grok.me recomendado ahora.",
   "tacticalNote": "Siguiente micro-paso recomendado para Jean Carlos.",
-  "suggestedStage": "contacto|cita_programada|visita_terreno|pronto_cierre|cerrado|pausa"
+  "suggestedStage": "contacto|resuelto|cita_programada|visita_terreno|pronto_cierre|cerrado|pausa"
 }`;
   }
 
@@ -303,7 +303,7 @@ DEVUELVE ÚNICAMENTE JSON VÁLIDO CON ESTAS CLAVES EXACTAS:
       if (m.role === "history_client") {
         turns.push({
           role: "user",
-          content: `[Historial previo - Cliente (${m.senderLabel || client.phone})]: ${m.text}`
+          content: `[Historial previo - Cliente${m.isAudio ? " (Nota de voz)" : ""} (${m.senderLabel || client.phone})]: ${m.text}`
         });
       } else if (m.role === "history_advisor") {
         turns.push({
@@ -323,7 +323,7 @@ DEVUELVE ÚNICAMENTE JSON VÁLIDO CON ESTAS CLAVES EXACTAS:
       } else if (m.role === "client") {
         turns.push({
           role: "user",
-          content: `[Mensaje actual/previo del cliente]: ${m.text || "(Adjuntó captura de pantalla)"}`
+          content: `[Mensaje actual/previo del cliente${m.isAudio ? " (Nota de voz)" : ""}]: ${m.text || "(Adjuntó captura de pantalla)"}`
         });
       } else if (m.role === "feedback") {
         turns.push({
@@ -332,9 +332,10 @@ DEVUELVE ÚNICAMENTE JSON VÁLIDO CON ESTAS CLAVES EXACTAS:
         });
       } else if (m.role === "assistant") {
         const chosen = m.usedOption === 2 ? m.option2 : m.option1;
+        const resolvedTag = m.resolved ? "\n[RESUELTO — SUGERENCIA YA ENVIADA AL CLIENTE]" : "";
         turns.push({
           role: "assistant",
-          content: `${chosen}${m.outcome ? `\n[Resultado: ${m.outcome}${m.feedbackNote ? " · " + m.feedbackNote : ""}]` : ""}`
+          content: `${chosen}${resolvedTag}${m.outcome ? `\n[Resultado: ${m.outcome}${m.feedbackNote ? " · " + m.feedbackNote : ""}]` : ""}`
         });
       }
     }
@@ -1004,6 +1005,93 @@ Si no le es posible *${schedule.primaryPair}*, puedo organizarle un espacio *${s
     }
   }
 
+  async function transcribeAudio({ audioDataUrl, mimeType = "audio/ogg", aiConfig, bridgeBase = "", cloudflareAvailable = false }) {
+    if (!audioDataUrl) return { ok: false, error: "Sin audio para transcribir." };
+    const cleanMime = String(mimeType || "audio/ogg").split(";")[0].trim();
+
+    // 1) Puente local PC (faster-whisper offline / Gemini local)
+    if (bridgeBase !== null && bridgeBase !== undefined) {
+      try {
+        const resp = await fetch(`${bridgeBase}/api/bridge/transcribe`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ audioDataUrl, mimeType: cleanMime })
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data.ok && data.transcript) {
+            return { ok: true, transcript: data.transcript, audioUrl: data.audioUrl || "", engine: data.engine || "puente-local" };
+          }
+          if (data.ok && data.audioUrl) {
+            // Quedó cacheado localmente; intentar nube/Gemini si no hubo whisper local
+            var cachedAudioUrl = data.audioUrl;
+          }
+        }
+      } catch {
+        // continuar con siguiente motor
+      }
+    }
+
+    // 2) Cloudflare Worker (/api/transcribe con @cf/openai/whisper o Gemini Secret)
+    const workerBase = getWorkerApiBase(aiConfig);
+    if (cloudflareAvailable || workerBase) {
+      try {
+        const b64 = String(audioDataUrl).includes(",") ? audioDataUrl.split(",")[1] : audioDataUrl;
+        const resp = await fetch(`${workerBase || ""}/api/transcribe`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ audioBase64: b64, mimeType: cleanMime })
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data.ok && data.transcript) {
+            return { ok: true, transcript: data.transcript, audioUrl: cachedAudioUrl || "", engine: data.engine || "cloudflare-whisper" };
+          }
+        }
+      } catch {
+        // continuar con Gemini directo
+      }
+    }
+
+    // 3) Gemini multimodal directo con API Key configurada
+    if (aiConfig?.apiKey && (!aiConfig.keyProvider || aiConfig.keyProvider === "gemini" || aiConfig.apiKey.startsWith("AIza"))) {
+      try {
+        const b64 = String(audioDataUrl).includes(",") ? audioDataUrl.split(",")[1] : audioDataUrl;
+        const model = aiConfig.model && aiConfig.model.includes("gemini") ? aiConfig.model : "gemini-2.5-flash";
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(aiConfig.apiKey)}`;
+        const resp = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  { text: "Transcribe fielmente en español esta nota de voz de WhatsApp de un cliente inmobiliario. Devuelve solo la transcripción." },
+                  { inlineData: { mimeType: cleanMime, data: b64 } }
+                ]
+              }
+            ],
+            generationConfig: { temperature: 0.1 }
+          })
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          const txt = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
+          if (txt) return { ok: true, transcript: txt, audioUrl: cachedAudioUrl || "", engine: `Gemini (${model})` };
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return {
+      ok: false,
+      audioUrl: cachedAudioUrl || "",
+      error: "No hay motor de transcripción activo aún (instala faster-whisper en el puente PC, despliega Cloudflare Worker o conecta Gemini). Igual puedes escuchar el audio aquí."
+    };
+  }
+
   return {
     getYopalSchedule,
     applyQuoteRule,
@@ -1016,6 +1104,7 @@ Si no le es posible *${schedule.primaryPair}*, puedo organizarle un espacio *${s
     resolveProvider,
     hasRealAiConfigured,
     testConnection,
+    transcribeAudio,
     generate
   };
 })();

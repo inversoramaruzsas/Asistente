@@ -144,11 +144,12 @@ En cualquier párrafo o bloque de texto dentro del mensaje que supere las 20 pal
 
   const STAGES = [
     { id: "contacto", label: "Contacto / Lead", short: "Contacto", color: "#5e6b78", ganttOrder: 1 },
-    { id: "cita_programada", label: "Cita programada", short: "Cita", color: "#d97706", ganttOrder: 2 },
-    { id: "visita_terreno", label: "Visita a terreno", short: "Terreno", color: "#0284c7", ganttOrder: 3 },
-    { id: "pronto_cierre", label: "Pronto de cierre", short: "Cierre pronto", color: "#15803d", ganttOrder: 4 },
-    { id: "cerrado", label: "Cerrado ganado", short: "Cerrado", color: "#14532d", ganttOrder: 5 },
-    { id: "pausa", label: "Pausa / Recuperar", short: "Pausa", color: "#9d2c22", ganttOrder: 6 }
+    { id: "resuelto", label: "Resuelto (Sugerencia enviada)", short: "Resuelto", color: "#059669", ganttOrder: 2 },
+    { id: "cita_programada", label: "Cita programada", short: "Cita", color: "#d97706", ganttOrder: 3 },
+    { id: "visita_terreno", label: "Visita a terreno", short: "Terreno", color: "#0284c7", ganttOrder: 4 },
+    { id: "pronto_cierre", label: "Pronto de cierre", short: "Cierre pronto", color: "#15803d", ganttOrder: 5 },
+    { id: "cerrado", label: "Cerrado ganado", short: "Cerrado", color: "#14532d", ganttOrder: 6 },
+    { id: "pausa", label: "Pausa / Recuperar", short: "Pausa", color: "#9d2c22", ganttOrder: 7 }
   ];
 
   const PROJECTS = [

@@ -8,5 +8,6 @@ bridge/.env
 bridge/*.db
 bridge/*.db-journal
 bridge/asistente_chrome_profile/
+bridge/audio_cache/
 bridge/__pycache__/
 

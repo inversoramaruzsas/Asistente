@@ -1,9 +1,16 @@
 """
 Observador Solo Lectura de WhatsApp Web en Chrome Aislado (CDP 9335).
-- Lanza un perfil Chrome dedicado (asistente_chrome_profile) sin interferir con Chrome normal ni con el bot Meta (9333).
-- Captura el QR oficial de https://web.whatsapp.com para mostrarlo dentro de Asistente Maruz.
-- Mientras la sesión esté activa, lee conversaciones nuevas en modo SOLO LECTURA (nunca escribe ni envía nada en WhatsApp)
-  y las correlaciona en SQLite (asistente_maruz.db) + opcionalmente en Cloudflare KV.
+Reglas estrictas de seguridad operativa:
+1. NUNCA envía mensajes en WhatsApp Business (100% solo lectura).
+2. NUNCA abre chats SIN LEER (conserva el indicador de no leído intacto para evitar conflictos;
+   solo captura la vista previa visible en la lista lateral sin hacer clic).
+3. NUNCA contesta ni interactúa con llamadas entrantes (si suena una llamada, espera sin tocar botones).
+4. En chats YA LEÍDOS (priorizando los últimos chats arriba en la lista): entra, escanea la conversación
+   completa (haciendo scroll moderado hacia arriba), extrae y transcribe notas de voz (para reproducirlas
+   y leer su contenido en Asistente Maruz), registra todo en SQLite y genera DE INMEDIATO el próximo paso.
+5. Sincronización bidireccional con Cloudflare KV (si CLOUDFLARE_WORKER_URL está configurado) para que
+   puedas abrir la app publicada desde otro dispositivo (celular/tablet) sin escanear WhatsApp allá y
+   recibir en el PC cada chat marcado como 'Resuelto'.
 """
 
 import base64
@@ -16,8 +23,9 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+import audio_transcriber
 import config
 import database
 
@@ -62,7 +70,8 @@ def _launch_isolated_chrome() -> bool:
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-timer-throttling",
-        "--window-size=1120,820",
+        "--mute-audio",
+        "--window-size=1160,840",
         config.WHATSAPP_WEB_URL,
     ]
     creationflags = 0
@@ -85,12 +94,21 @@ class WhatsAppBridgeWorker:
         self._thread: Optional[threading.Thread] = None
 
         self.status: str = "stopped"  # stopped | starting | awaiting_qr | connected | error
-        self.status_detail: str = "Puente Chrome detenido. Toca 'Iniciar Puente Chrome' para cargar el QR oficial."
+        self.status_detail: str = (
+            "Puente Chrome detenido. Toca 'Iniciar Chrome (QR)' para vincular WhatsApp Web en modo solo lectura."
+        )
         self.qr_data_url: Optional[str] = None
         self.qr_updated_at: Optional[str] = None
         self.last_scan_at: Optional[str] = None
+        self.last_cloud_sync_at: Optional[str] = None
         self.messages_synced: int = 0
+        self.audios_transcribed: int = 0
+        self.auto_suggestions_generated: int = 0
+        self.unread_protected_count: int = 0
+        self.calls_ignored_count: int = 0
         self.cycle_count: int = 0
+        # Memoria de última firma vista por chat para no re-abrir chats ya escaneados sin cambios
+        self._last_seen_row_sig: Dict[str, str] = {}
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -104,7 +122,21 @@ class WhatsAppBridgeWorker:
                 "hasQr": bool(self.qr_data_url),
                 "qrUpdatedAt": self.qr_updated_at,
                 "lastScanAt": self.last_scan_at,
+                "lastCloudSyncAt": self.last_cloud_sync_at,
                 "messagesSynced": self.messages_synced,
+                "audiosTranscribed": self.audios_transcribed,
+                "autoSuggestionsGenerated": self.auto_suggestions_generated,
+                "unreadProtectedCount": self.unread_protected_count,
+                "callsIgnoredCount": self.calls_ignored_count,
+                "whisperAvailable": audio_transcriber.is_faster_whisper_available(),
+                "geminiConfigured": bool(config.GEMINI_API_KEY),
+                "cloudMirrorConfigured": bool(config.CLOUDFLARE_WORKER_URL),
+                "guards": {
+                    "neverOpenUnread": True,
+                    "neverAnswerCalls": True,
+                    "readOnlyMode": True,
+                    "autoSuggest": config.AUTO_GENERATE_NEXT_STEP,
+                },
                 "roomKey": self.room_key,
                 "recentEvents": database.get_recent_whatsapp_events(12),
             }
@@ -127,7 +159,7 @@ class WhatsAppBridgeWorker:
                 return self.get_status()
             if not PLAYWRIGHT_AVAILABLE:
                 self.status = "error"
-                self.status_detail = "Falta instalar Playwright en Python. Ejecuta: pip install playwright"
+                self.status_detail = "Falta instalar Playwright en Python. Ejecuta: pip install -r bridge/requirements.txt"
                 return self.get_status()
             self._stop_event.clear()
             self.status = "starting"
@@ -159,25 +191,74 @@ class WhatsAppBridgeWorker:
             elif status != "awaiting_qr":
                 self.qr_data_url = None
 
-    def _mirror_to_cloudflare_if_configured(self) -> None:
+    def sync_cloud_bidirectional(self, push_after: bool = True) -> bool:
+        """
+        Sincronización en línea PC <-> otros dispositivos vía Cloudflare Worker KV:
+        1. Descarga cambios remotos (ej. chats marcados como 'Resuelto' desde el celular) y los mezcla en SQLite.
+        2. Sube el estado consolidado (nuevos chats escaneados, audios transcritos y sugerencias inmediatas).
+        """
         if not config.CLOUDFLARE_WORKER_URL:
-            return
-        state = database.get_room_state(self.room_key)
-        if not state:
-            return
+            return False
+        url = f"{config.CLOUDFLARE_WORKER_URL}/api/sync?room={self.room_key}"
         try:
-            url = f"{config.CLOUDFLARE_WORKER_URL}/api/sync?room={self.room_key}"
-            data = json.dumps(state, ensure_ascii=False).encode("utf-8")
-            req = urllib.request.Request(
-                url,
-                data=data,
-                headers={"Content-Type": "application/json"},
-                method="PUT",
-            )
-            with urllib.request.urlopen(req, timeout=6):
-                pass
+            # 1) Pull remoto (trae marcas de 'Resuelto' hechas en el celular u otro navegador)
+            with urllib.request.urlopen(url, timeout=8) as resp:
+                remote_wrap = json.loads(resp.read().decode("utf-8"))
+                remote_data = remote_wrap.get("data") if isinstance(remote_wrap, dict) else None
+                if isinstance(remote_data, dict) and isinstance(remote_data.get("clients"), list):
+                    database.save_room_state(self.room_key, remote_data, merge_existing=True)
+
+            # 2) Push estado consolidado a la nube
+            if push_after:
+                state = database.get_room_state(self.room_key)
+                if state:
+                    # En la nube, conservar texto + transcripciones + sugerencias (evitar blobs locales gigantes)
+                    req = urllib.request.Request(
+                        url,
+                        data=json.dumps(state, ensure_ascii=False).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="PUT",
+                    )
+                    with urllib.request.urlopen(req, timeout=10):
+                        pass
+
+            with self._lock:
+                self.last_cloud_sync_at = _utc_now()
+            return True
         except Exception:
-            pass
+            return False
+
+    def _has_incoming_call(self, page) -> bool:
+        """
+        Detecta si hay una llamada o videollamada entrante en WhatsApp Web.
+        REGLA ESTRICTA: JAMÁS contestar ni hacer clic en botones de llamada.
+        """
+        script = """
+        () => {
+          const selectors = [
+            '[data-testid*="incoming-call"]',
+            '[data-testid*="call-accept"]',
+            '[data-testid*="call-reject"]',
+            '[aria-label*="Llamada entrante"]',
+            '[aria-label*="llamada entrante"]',
+            '[aria-label*="Videollamada entrante"]',
+            '[aria-label*="Incoming voice call"]',
+            '[aria-label*="Incoming video call"]',
+            'button[aria-label*="Contestar"]',
+            'button[aria-label*="Aceptar llamada"]',
+            'button[aria-label*="Accept"]'
+          ];
+          for (const sel of selectors) {
+            const el = document.querySelector(sel);
+            if (el && el.offsetParent !== null) return true;
+          }
+          return false;
+        }
+        """
+        try:
+            return bool(page.evaluate(script))
+        except Exception:
+            return False
 
     def _capture_qr_screenshot(self, page) -> Optional[str]:
         selectors = [
@@ -201,23 +282,61 @@ class WhatsAppBridgeWorker:
         return None
 
     def _read_visible_chat_rows(self, page) -> List[Dict[str, Any]]:
-        """Lee los encabezados visibles en #pane-side sin enviar nada ni alterar mensajes."""
-        script = """
+        """
+        Lee los últimos chats visibles en #pane-side en orden visual (más recientes arriba),
+        detectando con precisión si cada fila está SIN LEER para JAMÁS abrir chats sin leer.
+        """
+        script = r"""
         () => {
           const pane = document.querySelector('#pane-side');
           if (!pane) return [];
-          const rows = Array.from(pane.querySelectorAll('[role="listitem"], [role="row"]'));
-          return rows.slice(0, 18).map((row, idx) => {
+          const rawRows = Array.from(pane.querySelectorAll('[role="listitem"], [role="row"]'));
+          // Ordenar estrictamente de arriba hacia abajo (últimos chats primero)
+          const sorted = rawRows
+            .map((el) => ({ el, top: el.getBoundingClientRect().top }))
+            .filter((item) => item.top >= 0)
+            .sort((a, b) => a.top - b.top)
+            .slice(0, 18);
+
+          return sorted.map(({ el: row }, idx) => {
             const titleEl = row.querySelector('span[dir="auto"][title], span[title]');
             const title = titleEl ? (titleEl.getAttribute('title') || titleEl.textContent || '').trim() : '';
+
+            // Detección estricta de estado SIN LEER (múltiples selectores en español e inglés)
+            const unreadSelectors = [
+              '[aria-label*="no leído"]',
+              '[aria-label*="no leido"]',
+              '[aria-label*="no leídos"]',
+              '[aria-label*="no leidos"]',
+              '[aria-label*="unread"]',
+              '[data-testid="icon-unread-count"]',
+              '[data-icon="unread-count"]'
+            ];
+            let hasUnread = unreadSelectors.some((s) => Boolean(row.querySelector(s)));
+
+            // Respaldo: badge numérico pequeño o marcador de chat marcado como no leído
+            if (!hasUnread) {
+              const badges = Array.from(row.querySelectorAll('span[aria-label]'));
+              for (const b of badges) {
+                const al = (b.getAttribute('aria-label') || '').toLowerCase();
+                if (al.includes('no le') || al.includes('unread')) {
+                  hasUnread = true;
+                  break;
+                }
+              }
+            }
+
             const spans = Array.from(row.querySelectorAll('span[dir="ltr"], span[dir="auto"]'))
-              .map(s => (s.textContent || '').trim())
+              .map((s) => (s.textContent || '').trim())
               .filter(Boolean);
             const preview = spans.length > 1 ? spans[spans.length - 1] : '';
-            const unreadBadge = row.querySelector('[aria-label*="no leído"], [aria-label*="unread"], [data-testid="icon-unread-count"]');
-            const hasUnread = Boolean(unreadBadge);
-            return { idx, title, preview, hasUnread };
-          }).filter(r => r.title);
+            const hasAudioPreview = Boolean(
+              row.querySelector('[data-icon*="audio"], [data-icon*="ptt"], [data-testid*="audio"]') ||
+              /mensaje de voz|voice message|audio|0:\d\d|\d:\d\d/i.test(preview)
+            );
+            const isGroup = Boolean(row.querySelector('[data-icon="default-group"], [data-testid="default-group"]'));
+            return { idx, title, preview, hasUnread, hasAudioPreview, isGroup };
+          }).filter((r) => r.title);
         }
         """
         try:
@@ -225,30 +344,262 @@ class WhatsAppBridgeWorker:
         except Exception:
             return []
 
-    def _read_open_conversation(self, page) -> Dict[str, Any]:
-        """Extrae el título/teléfono y los últimos mensajes visibles del hilo abierto (solo lectura)."""
+    def _safe_open_read_chat(self, page, target_title: str) -> bool:
+        """
+        Abre un chat ÚNICAMENTE si vuelve a confirmar en vivo que NO tiene indicador de no leído
+        y que NO hay llamada entrante sonando.
+        """
+        if self._has_incoming_call(page):
+            with self._lock:
+                self.calls_ignored_count += 1
+            return False
+
+        script = """
+        (targetTitle) => {
+          const pane = document.querySelector('#pane-side');
+          if (!pane) return { opened: false, reason: 'no_pane' };
+          const rows = Array.from(pane.querySelectorAll('[role="listitem"], [role="row"]'));
+          for (const row of rows) {
+            const titleEl = row.querySelector('span[dir="auto"][title], span[title]');
+            const title = titleEl ? (titleEl.getAttribute('title') || titleEl.textContent || '').trim() : '';
+            if (title !== targetTitle) continue;
+
+            // Doble verificación en vivo: si se acaba de volver NO LEÍDO, abortar sin hacer clic
+            const isUnread = Boolean(
+              row.querySelector(
+                '[aria-label*="no leído"], [aria-label*="no leido"], [aria-label*="unread"], [data-testid="icon-unread-count"], [data-icon="unread-count"]'
+              )
+            );
+            if (isUnread) return { opened: false, reason: 'unread_protected' };
+
+            row.click();
+            return { opened: true, reason: 'ok' };
+          }
+          return { opened: false, reason: 'not_found' };
+        }
+        """
+        try:
+            res = page.evaluate(script, target_title)
+            if isinstance(res, dict) and res.get("opened"):
+                time.sleep(0.9)
+                return True
+            if isinstance(res, dict) and res.get("reason") == "unread_protected":
+                with self._lock:
+                    self.unread_protected_count += 1
+            return False
+        except Exception:
+            return False
+
+    def _scroll_open_conversation_up(self, page) -> None:
+        """Hace scroll moderado hacia arriba en un chat YA LEÍDO para cargar el historial completo."""
+        script = """
+        () => {
+          const main = document.querySelector('#main');
+          if (!main) return false;
+          const scrollers = Array.from(main.querySelectorAll('div[tabindex="0"], div[role="application"]'));
+          for (const el of scrollers) {
+            if (el.scrollHeight > el.clientHeight + 60) {
+              el.scrollTop = Math.max(0, el.scrollTop - Math.max(600, el.clientHeight * 0.9));
+              return true;
+            }
+          }
+          return false;
+        }
+        """
+        for _ in range(max(1, config.MAX_SCROLL_PASSES)):
+            if self._stop_event.is_set() or self._has_incoming_call(page):
+                break
+            try:
+                moved = page.evaluate(script)
+                if not moved:
+                    break
+                time.sleep(0.55)
+            except Exception:
+                break
+
+        # Volver suavemente al final para ver los mensajes más recientes
+        try:
+            page.evaluate(
+                """() => {
+                  const main = document.querySelector('#main');
+                  if (!main) return;
+                  const scrollers = Array.from(main.querySelectorAll('div[tabindex="0"], div[role="application"]'));
+                  for (const el of scrollers) {
+                    if (el.scrollHeight > el.clientHeight + 60) {
+                      el.scrollTop = el.scrollHeight;
+                    }
+                  }
+                }"""
+            )
+            time.sleep(0.35)
+        except Exception:
+            pass
+
+    def _extract_audio_blob_from_bubble(self, page, bubble_index: int) -> Tuple[Optional[bytes], str, str]:
+        """
+        Extrae los bytes de una nota de voz en un chat YA LEÍDO (con audio silenciado para no molestar)
+        y lee cualquier transcripción nativa de WhatsApp Web si ya está visible.
+        """
+        # 1) Primero intentar leer transcripción nativa o <audio src="blob:..."> ya montado
+        read_script = """
+        async (idx) => {
+          const main = document.querySelector('#main');
+          if (!main) return null;
+          const nodes = Array.from(main.querySelectorAll('div.message-in, div.message-out'));
+          const node = nodes[idx];
+          if (!node) return null;
+
+          // Transcripción nativa de WhatsApp Web si existe
+          const trEl = node.querySelector('[data-testid="audio-transcription"], [data-testid*="transcript"]');
+          const domTranscript = trEl ? (trEl.innerText || trEl.textContent || '').trim() : '';
+
+          const fetchBlob = async (audioEl) => {
+            if (!audioEl || !audioEl.src) return null;
+            try {
+              const resp = await fetch(audioEl.src);
+              const blob = await resp.blob();
+              const buf = await blob.arrayBuffer();
+              const bytes = new Uint8Array(buf);
+              let bin = '';
+              const chunk = 0x8000;
+              for (let i = 0; i < bytes.length; i += chunk) {
+                bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+              }
+              return { b64: btoa(bin), mime: blob.type || 'audio/ogg' };
+            } catch {
+              return null;
+            }
+          };
+
+          let audioEl = node.querySelector('audio');
+          if (audioEl && audioEl.src) {
+            const got = await fetchBlob(audioEl);
+            return { ...(got || {}), domTranscript };
+          }
+
+          // Si el <audio> solo se descifra al pulsar Play en un chat YA LEÍDO, activarlo silenciado brevemente
+          const playBtn = node.querySelector(
+            'button[aria-label*="Reproducir"], button[aria-label*="Play"], [data-testid="audio-play"], [data-icon="audio-play"]'
+          );
+          if (playBtn) {
+            playBtn.click();
+            await new Promise((r) => setTimeout(r, 1100));
+            const allAudios = Array.from(document.querySelectorAll('audio'));
+            allAudios.forEach((a) => { try { a.muted = true; a.volume = 0; a.pause(); } catch {} });
+            audioEl = node.querySelector('audio') || allAudios.find((a) => a.src && a.src.startsWith('blob:'));
+            const got = await fetchBlob(audioEl);
+            return { ...(got || {}), domTranscript };
+          }
+
+          return { domTranscript };
+        }
+        """
+        try:
+            res = page.evaluate(read_script, bubble_index)
+            if not isinstance(res, dict):
+                return None, "audio/ogg", ""
+            dom_tr = str(res.get("domTranscript") or "").strip()
+            b64 = res.get("b64")
+            mime = str(res.get("mime") or "audio/ogg")
+            if b64:
+                return base64.b64decode(b64), mime, dom_tr
+            return None, mime, dom_tr
+        except Exception:
+            return None, "audio/ogg", ""
+
+    def _read_full_open_conversation(self, page) -> Dict[str, Any]:
+        """
+        Escanea el hilo abierto completo (texto + notas de voz con extracción y transcripción).
+        """
+        self._scroll_open_conversation_up(page)
+
         script = """
         () => {
           const main = document.querySelector('#main');
           if (!main) return null;
-          const headerTitleEl = main.querySelector('header span[dir="auto"][title], header span[title], header [data-testid="conversation-info-header-chat-title"]');
+          const headerTitleEl = main.querySelector(
+            'header span[dir="auto"][title], header span[title], header [data-testid="conversation-info-header-chat-title"]'
+          );
           const headerTitle = headerTitleEl ? (headerTitleEl.getAttribute('title') || headerTitleEl.textContent || '').trim() : '';
-          const msgNodes = Array.from(main.querySelectorAll('div.message-in, div.message-out')).slice(-16);
-          const messages = msgNodes.map((node) => {
+
+          // Intentar detectar número de teléfono si aparece en el subtítulo del header
+          const headerSubEl = main.querySelector('header span[title*="+"], header [data-testid="conversation-info-header-chat-subtitle"]');
+          const headerSub = headerSubEl ? (headerSubEl.textContent || '').trim() : '';
+
+          const allNodes = Array.from(main.querySelectorAll('div.message-in, div.message-out'));
+          const startOffset = Math.max(0, allNodes.length - 50);
+          const slice = allNodes.slice(startOffset);
+
+          const messages = slice.map((node, localIdx) => {
+            const globalIdx = startOffset + localIdx;
             const isOut = node.classList.contains('message-out');
             const pre = node.querySelector('[data-pre-plain-text]');
             const meta = pre ? (pre.getAttribute('data-pre-plain-text') || '') : '';
-            const textEl = node.querySelector('span.selectable-text');
-            const text = textEl ? (textEl.innerText || textEl.textContent || '').trim() : '';
-            return { direction: isOut ? 'outbound' : 'inbound', meta, text };
-          }).filter(m => m.text);
-          return { headerTitle, messages };
+            const textEls = Array.from(node.querySelectorAll('span.selectable-text'));
+            const text = textEls.map((el) => (el.innerText || el.textContent || '').trim()).filter(Boolean).join('\\n').trim();
+
+            const isAudio = Boolean(
+              node.querySelector('audio, [data-testid="audio-play"], [data-icon="audio-play"], [data-icon="ptt-status"], button[aria-label*="mensaje de voz"], button[aria-label*="voice message"]')
+            );
+            const trEl = node.querySelector('[data-testid="audio-transcription"], [data-testid*="transcript"]');
+            const domTranscript = trEl ? (trEl.innerText || trEl.textContent || '').trim() : '';
+
+            return {
+              domIndex: globalIdx,
+              direction: isOut ? 'outbound' : 'inbound',
+              meta,
+              text,
+              isAudio,
+              domTranscript
+            };
+          }).filter((m) => m.text || m.isAudio);
+
+          return { headerTitle, headerSub, messages };
         }
         """
         try:
-            return page.evaluate(script) or {}
+            conv = page.evaluate(script) or {}
         except Exception:
             return {}
+
+        if not conv or not conv.get("messages"):
+            return conv
+
+        # Transcribir hasta las últimas 3 notas de voz encontradas en la conversación
+        enriched_messages: List[Dict[str, Any]] = []
+        audio_indices = [i for i, m in enumerate(conv["messages"]) if m.get("isAudio")][-3:]
+        audio_index_set = set(audio_indices)
+
+        for i, msg in enumerate(conv["messages"]):
+            if msg.get("isAudio") and i in audio_index_set:
+                audio_bytes, mime, dom_tr = self._extract_audio_blob_from_bubble(page, msg["domIndex"])
+                combined_dom = dom_tr or msg.get("domTranscript") or ""
+                tr_res = audio_transcriber.transcribe_and_store_audio(
+                    audio_bytes=audio_bytes,
+                    mime_type=mime,
+                    dom_transcript=combined_dom,
+                )
+                transcript = (tr_res.get("transcript") or "").strip()
+                if transcript:
+                    with self._lock:
+                        self.audios_transcribed += 1
+                    msg["text"] = f"🎙️ [Audio transcrito]: {transcript}"
+                elif not msg.get("text"):
+                    msg["text"] = "🎙️ Nota de voz capturada (lista para reproducir y escuchar en el app)"
+                msg["audioUrl"] = tr_res.get("audioUrl", "")
+                msg["audioMime"] = tr_res.get("mimeType", mime)
+                msg["audioEngine"] = tr_res.get("engine", "")
+                msg["audioMeta"] = tr_res
+            elif msg.get("isAudio") and not msg.get("text"):
+                msg["text"] = (
+                    f"🎙️ [Audio transcrito]: {msg['domTranscript']}"
+                    if msg.get("domTranscript")
+                    else "🎙️ Nota de voz en historial"
+                )
+            enriched_messages.append(msg)
+
+        conv["messages"] = enriched_messages
+        return conv
 
     def _run_loop(self) -> None:
         if not _launch_isolated_chrome():
@@ -290,10 +641,19 @@ class WhatsAppBridgeWorker:
                         self._wait_interruptible(2.5)
                         continue
 
-                    # Sesión activa: observar conversaciones en modo solo lectura
+                    if self._has_incoming_call(page):
+                        with self._lock:
+                            self.calls_ignored_count += 1
+                        self._set_state(
+                            "connected",
+                            "📵 Llamada entrante detectada en WhatsApp Business (ignorada sin contestar). Esperando...",
+                        )
+                        self._wait_interruptible(4.0)
+                        continue
+
                     self._set_state(
                         "connected",
-                        "Sesión WhatsApp Web conectada (solo lectura). Correlacionando novedades con Asistente Maruz.",
+                        "Sesión activa (Solo lectura · Sin abrir no leídos · Sin contestar llamadas). Escaneando últimos chats...",
                     )
                     self._scan_once(page)
 
@@ -311,55 +671,101 @@ class WhatsAppBridgeWorker:
             self._set_state("error", f"Error en puente Chrome: {err}")
 
     def _scan_once(self, page) -> None:
+        # 0) Si hay nube configurada, primero jalar novedades (ej. chats marcados 'Resuelto' en celular)
+        if config.CLOUDFLARE_WORKER_URL:
+            self.sync_cloud_bidirectional(push_after=False)
+
+        if self._has_incoming_call(page):
+            with self._lock:
+                self.calls_ignored_count += 1
+            return
+
         rows = self._read_visible_chat_rows(page)
         changed = False
 
-        # Priorizar chats con indicador de no leídos (y revisar también el hilo que esté abierto)
-        open_conv = self._read_open_conversation(page)
-        if open_conv and open_conv.get("headerTitle") and open_conv.get("messages"):
-            msgs = open_conv["messages"]
-            last = msgs[-1]
-            res = database.correlate_whatsapp_message(
-                room_key=self.room_key,
-                raw_phone_or_title=open_conv["headerTitle"],
-                contact_name=open_conv["headerTitle"],
-                message_text=last["text"],
-                direction=last["direction"],
-                history_messages=msgs[:-1],
-            )
-            if res.get("inserted"):
-                self.messages_synced += 1
-                changed = True
-
-        # Registrar novedades visibles directamente desde la lista (solo lectura, sin forzar cambios en la sesión)
-        prioritized = [r for r in rows if r.get("hasUnread")] or rows[: config.MAX_CHATS_PER_CYCLE]
-        for row in prioritized[: config.MAX_CHATS_PER_CYCLE]:
-            if self._stop_event.is_set():
+        # Priorizar los ÚLTIMOS chats arriba en WhatsApp Web (orden top-to-bottom)
+        for row in rows[: config.MAX_CHATS_PER_CYCLE]:
+            if self._stop_event.is_set() or self._has_incoming_call(page):
                 break
+            if row.get("isGroup"):
+                continue
+
             title = row.get("title", "")
             preview = row.get("preview", "")
-            if not title or not preview:
+            if not title:
                 continue
-            # Evita marcar mensajes propios ("Tú: ...") como entrantes
-            is_out = preview.lower().startswith(("tú:", "tu:", "you:"))
-            clean_preview = preview.split(":", 1)[1].strip() if is_out and ":" in preview else preview
-            res = database.correlate_whatsapp_message(
-                room_key=self.room_key,
-                raw_phone_or_title=title,
-                contact_name=title,
-                message_text=clean_preview,
-                direction="outbound" if is_out else "inbound",
-            )
-            if res.get("inserted"):
-                self.messages_synced += 1
-                changed = True
-            time.sleep(min(0.6, config.CHAT_INSPECT_PAUSE_SEC / 4.0))
+
+            row_sig = f"{title}|{preview}|{'U' if row.get('hasUnread') else 'R'}"
+            if self._last_seen_row_sig.get(title) == row_sig:
+                continue
+
+            # REGLA 1: CHAT SIN LEER -> JAMÁS ABRIRLO (solo registrar vista previa sin hacer clic)
+            if row.get("hasUnread"):
+                with self._lock:
+                    self.unread_protected_count += 1
+                self._last_seen_row_sig[title] = row_sig
+                if preview:
+                    is_out = preview.lower().startswith(("tú:", "tu:", "you:"))
+                    clean_preview = preview.split(":", 1)[1].strip() if is_out and ":" in preview else preview
+                    if row.get("hasAudioPreview") and "audio" not in clean_preview.lower() and "voz" not in clean_preview.lower():
+                        clean_preview = f"🎙️ Nota de voz pendiente (chat conservado como NO leído) · {clean_preview}"
+                    res = database.correlate_whatsapp_message(
+                        room_key=self.room_key,
+                        raw_phone_or_title=title,
+                        contact_name=title,
+                        message_text=clean_preview,
+                        direction="outbound" if is_out else "inbound",
+                        unread_protected=True,
+                        auto_suggest=True,
+                    )
+                    if res.get("inserted"):
+                        with self._lock:
+                            self.messages_synced += 1
+                            if res.get("autoSuggested"):
+                                self.auto_suggestions_generated += 1
+                        changed = True
+                continue
+
+            # REGLA 2: CHAT YA LEÍDO -> abrir de forma segura, escanear conversación completa + audios y generar próximo paso
+            if not self._safe_open_read_chat(page, title):
+                continue
+
+            conv = self._read_full_open_conversation(page)
+            self._last_seen_row_sig[title] = row_sig
+
+            if conv and conv.get("messages"):
+                msgs = conv["messages"]
+                last = msgs[-1]
+                identifier = conv.get("headerTitle") or title
+                if len(database.normalize_phone_id(identifier)) < 7 and conv.get("headerSub"):
+                    if len(database.normalize_phone_id(conv["headerSub"])) >= 7:
+                        identifier = conv["headerSub"]
+
+                res = database.correlate_whatsapp_message(
+                    room_key=self.room_key,
+                    raw_phone_or_title=identifier,
+                    contact_name=conv.get("headerTitle") or title,
+                    message_text=last.get("text") or "",
+                    direction=last.get("direction") or "inbound",
+                    history_messages=msgs[:-1],
+                    audio_meta=last.get("audioMeta"),
+                    unread_protected=False,
+                    auto_suggest=True,
+                )
+                if res.get("inserted"):
+                    with self._lock:
+                        self.messages_synced += 1
+                        if res.get("autoSuggested"):
+                            self.auto_suggestions_generated += 1
+                    changed = True
+
+            time.sleep(max(1.0, config.CHAT_INSPECT_PAUSE_SEC))
 
         with self._lock:
             self.last_scan_at = _utc_now()
 
-        if changed:
-            self._mirror_to_cloudflare_if_configured()
+        if changed and config.CLOUDFLARE_WORKER_URL:
+            self.sync_cloud_bidirectional(push_after=True)
 
     def _wait_interruptible(self, seconds: float) -> None:
         self._scan_now_event.clear()

@@ -1,12 +1,18 @@
 """
 Servidor Puente Local · Asistente Maruz S.A.S. (http://127.0.0.1:8765)
 1. Persistencia SQLite automática (/api/sync) compartida entre TODOS los navegadores de tu PC (clientes + API Key cifrada).
-2. Puente de Chrome aislado en modo solo lectura para escanear el QR oficial de WhatsApp Web (/api/bridge/qr, /api/bridge/status).
-3. Sirve también la app web directamente en http://127.0.0.1:8765 y acepta llamadas CORS/Private-Network desde GitHub Pages.
+2. Puente de Chrome aislado en modo SOLO LECTURA para WhatsApp Web:
+   - NUNCA abre chats sin leer ni contesta llamadas.
+   - Escanea conversaciones leídas completas + notas de voz (reproducción + transcripción).
+   - Genera DE INMEDIATO el próximo paso sugerido al detectar novedades.
+   - Sincroniza bidireccionalmente con tu app publicada en línea (si configuras CLOUDFLARE_WORKER_URL).
+3. Sirve audios capturados en /api/bridge/audio/<archivo>, transcripción en /api/bridge/transcribe y sugerencias en /api/bridge/suggest.
 """
 
+import base64
 import json
 import mimetypes
+import re
 import socket
 import sys
 import urllib.parse
@@ -14,6 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict
 
+import audio_transcriber
+import auto_suggester
 import config
 import database
 from whatsapp_reader import WhatsAppBridgeWorker
@@ -44,7 +52,6 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        # Log limpio y compacto en consola
         sys.stdout.write(f"[Puente Maruz] {self.command} {self.path}\n")
         sys.stdout.flush()
 
@@ -88,9 +95,13 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "platform": "local-bridge",
-                    "ai": False,
+                    "ai": bool(config.GEMINI_API_KEY),
+                    "bridgeAi": True,
                     "kv": True,
                     "bridge": True,
+                    "audioTranscribe": True,
+                    "whisperAvailable": st["whisperAvailable"],
+                    "cloudMirrorConfigured": st["cloudMirrorConfigured"],
                     "whatsappStatus": st["status"],
                     "cdpPort": config.CHROME_CDP_PORT,
                 }
@@ -111,7 +122,11 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
             self._send_json(_WORKER.get_qr())
             return
 
-        # Servir el frontend estático de Asistente Maruz desde ../
+        if path.startswith("/api/bridge/audio/"):
+            fname = path.split("/api/bridge/audio/", 1)[1]
+            self._serve_cached_audio(fname)
+            return
+
         self._serve_static_file(path)
 
     def do_PUT(self) -> None:
@@ -123,7 +138,9 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
             room = sanitize_room((qs.get("room") or [config.DEFAULT_SYNC_ROOM])[0])
             try:
                 payload = self._read_json_body()
-                saved = database.save_room_state(room, payload)
+                saved = database.save_room_state(room, payload, merge_existing=True)
+                if config.CLOUDFLARE_WORKER_URL:
+                    _WORKER.sync_cloud_bidirectional(push_after=True)
                 self._send_json({"ok": True, "kvConfigured": True, "storage": "sqlite-local", "updatedAt": saved["updatedAt"]})
             except Exception as err:
                 self._send_json({"ok": False, "error": str(err)}, 400)
@@ -149,29 +166,119 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
             self._send_json(_WORKER.trigger_scan_now())
             return
 
-        # Endpoint auxiliar para pruebas o webhooks locales hacia el mismo SQLite
+        if path == "/api/bridge/transcribe":
+            try:
+                body = self._read_json_body()
+                raw_b64 = str(body.get("audioBase64") or body.get("audioDataUrl") or "")
+                mime = str(body.get("mimeType") or "audio/ogg")
+                if raw_b64.startswith("data:"):
+                    header, b64_part = raw_b64.split(",", 1)
+                    m = re.match(r"data:([^;]+)", header)
+                    if m:
+                        mime = m.group(1)
+                    raw_b64 = b64_part
+                audio_bytes = base64.b64decode(raw_b64) if raw_b64 else b""
+                if not audio_bytes:
+                    self._send_json({"ok": False, "error": "Audio vacío"}, 400)
+                    return
+                res = audio_transcriber.transcribe_and_store_audio(
+                    audio_bytes=audio_bytes,
+                    mime_type=mime,
+                    dom_transcript=str(body.get("domTranscript") or ""),
+                )
+                self._send_json(res)
+            except Exception as err:
+                self._send_json({"ok": False, "error": str(err)}, 400)
+            return
+
+        if path == "/api/bridge/suggest":
+            try:
+                body = self._read_json_body()
+                client = body.get("client")
+                if not isinstance(client, dict):
+                    room = sanitize_room(body.get("room") or config.DEFAULT_SYNC_ROOM)
+                    cid = str(body.get("clientId") or "")
+                    state = database.get_room_state(room) or {}
+                    client = next((c for c in (state.get("clients") or []) if c.get("id") == cid), None)
+                if not client:
+                    self._send_json({"ok": False, "error": "Cliente no encontrado"}, 404)
+                    return
+                suggestion = auto_suggester.generate_next_step(client)
+                self._send_json({"ok": True, "suggestion": suggestion})
+            except Exception as err:
+                self._send_json({"ok": False, "error": str(err)}, 400)
+            return
+
         if path == "/api/bridge/ingest":
             try:
                 body = self._read_json_body()
                 room = sanitize_room(body.get("room") or config.DEFAULT_SYNC_ROOM)
+                audio_meta = None
+                raw_audio = str(body.get("audioBase64") or body.get("audioDataUrl") or "")
+                if raw_audio:
+                    mime = str(body.get("audioMime") or "audio/ogg")
+                    if raw_audio.startswith("data:"):
+                        header, raw_audio = raw_audio.split(",", 1)
+                        m = re.match(r"data:([^;]+)", header)
+                        if m:
+                            mime = m.group(1)
+                    audio_meta = audio_transcriber.transcribe_and_store_audio(
+                        audio_bytes=base64.b64decode(raw_audio),
+                        mime_type=mime,
+                        dom_transcript=str(body.get("domTranscript") or ""),
+                    )
+
+                msg_text = str(body.get("text") or "")
+                if audio_meta and audio_meta.get("transcript") and not msg_text:
+                    msg_text = f"🎙️ [Audio transcrito]: {audio_meta['transcript']}"
+
                 res = database.correlate_whatsapp_message(
                     room_key=room,
                     raw_phone_or_title=body.get("phone") or body.get("contactName") or "",
                     contact_name=body.get("contactName") or "",
-                    message_text=body.get("text") or "",
+                    message_text=msg_text,
                     direction=body.get("direction") or "inbound",
                     history_messages=body.get("history") or None,
+                    audio_meta=audio_meta,
+                    unread_protected=bool(body.get("unreadProtected", False)),
+                    auto_suggest=bool(body.get("autoSuggest", True)),
                 )
-                self._send_json({"ok": True, **res})
+                if res.get("inserted") and config.CLOUDFLARE_WORKER_URL:
+                    _WORKER.sync_cloud_bidirectional(push_after=True)
+                self._send_json({"ok": True, **res, "audio": audio_meta})
             except Exception as err:
                 self._send_json({"ok": False, "error": str(err)}, 400)
             return
 
         self._send_json({"ok": False, "error": "Ruta POST no encontrada"}, 404)
 
+    def _serve_cached_audio(self, filename: str) -> None:
+        if not re.match(r"^[a-zA-Z0-9_.-]+$", filename) or ".." in filename:
+            self.send_error(403, "Nombre de audio inválido")
+            return
+        file_path = (config.AUDIO_CACHE_DIR / filename).resolve()
+        try:
+            file_path.relative_to(config.AUDIO_CACHE_DIR.resolve())
+        except ValueError:
+            self.send_error(403, "Acceso denegado")
+            return
+        if not file_path.exists() or not file_path.is_file():
+            self.send_error(404, "Audio no encontrado")
+            return
+        mime, _ = mimetypes.guess_type(str(file_path))
+        if filename.endswith(".ogg") or filename.endswith(".opus"):
+            mime = "audio/ogg"
+        data = file_path.read_bytes()
+        self.send_response(200)
+        self._send_cors_headers()
+        self.send_header("Content-Type", mime or "audio/ogg")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def _serve_static_file(self, url_path: str) -> None:
         rel = "index.html" if url_path in ("", "/") else url_path.lstrip("/")
-        # Bloquea lectura de archivos internos del servidor/puente
         if rel.startswith(("bridge/", ".git", "worker.js", "wrangler.jsonc")) or ".." in rel:
             self.send_error(403, "Acceso denegado")
             return
@@ -201,14 +308,17 @@ def main() -> None:
         sys.exit(0)
 
     database.init_db()
+    config.AUDIO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     server = ThreadingHTTPServer((config.BRIDGE_HOST, config.BRIDGE_PORT), MaruzBridgeHandler)
-    print("=" * 64)
+    print("=" * 68)
     print("  ASISTENTE MARUZ · PUENTE LOCAL SQLITE + CHROME WHATSAPP WEB")
-    print(f"  App local:    http://{config.BRIDGE_HOST}:{config.BRIDGE_PORT}")
-    print(f"  Chrome CDP:   puerto {config.CHROME_CDP_PORT} (perfil aislado asistente_chrome_profile)")
-    print(f"  Base SQLite:  {config.DB_PATH}")
-    print("  Modo:         SOLO LECTURA en WhatsApp Web (nunca envía mensajes)")
-    print("=" * 64)
+    print(f"  App local:      http://{config.BRIDGE_HOST}:{config.BRIDGE_PORT}")
+    print(f"  Chrome CDP:     puerto {config.CHROME_CDP_PORT} (perfil asistente_chrome_profile)")
+    print(f"  Base SQLite:    {config.DB_PATH}")
+    print(f"  Audio/Whisper:  {'faster-whisper LOCAL OK' if audio_transcriber.is_faster_whisper_available() else 'Gemini/Nube o instalar faster-whisper'}")
+    print(f"  Nube online:    {config.CLOUDFLARE_WORKER_URL or 'Solo local PC (configura CLOUDFLARE_WORKER_URL en .env para celular)'}")
+    print("  Protecciones:   SOLO LECTURA | NO abre chats sin leer | NO contesta llamadas")
+    print("=" * 68)
     sys.stdout.flush()
 
     try:

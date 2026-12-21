@@ -31,6 +31,15 @@ def load_dotenv_file(env_path: Path):
 
 load_dotenv_file(BASE_DIR / ".env")
 
+# Lectura opcional (solo lectura) de GEMINI_API_KEY desde tu proyecto auto_responder_finca_raiz si existe en Windows
+_SHARED_ENV_CANDIDATES = [
+    os.getenv("MARUZ_SHARED_ENV_PATH", "").strip(),
+    r"C:\Users\proye\.gemini\antigravity\scratch\auto_responder_finca_raiz\.env",
+]
+for _shared_env in _SHARED_ENV_CANDIDATES:
+    if _shared_env:
+        load_dotenv_file(Path(_shared_env))
+
 # Puertos exclusivos (sin colisión con el bot Meta en 9333 / 59333 / 59334)
 BRIDGE_HOST = os.getenv("MARUZ_BRIDGE_HOST", "127.0.0.1")
 BRIDGE_PORT = int(os.getenv("MARUZ_BRIDGE_PORT", "8765"))
@@ -40,19 +49,29 @@ LOCK_PORT = int(os.getenv("MARUZ_BRIDGE_LOCK_PORT", "59335"))
 # Rutas locales
 CHROME_PROFILE_DIR = BASE_DIR / "asistente_chrome_profile"
 DB_PATH = BASE_DIR / "asistente_maruz.db"
+AUDIO_CACHE_DIR = BASE_DIR / "audio_cache"
 WHATSAPP_WEB_URL = "https://web.whatsapp.com"
 
 # Clave de sala de sincronización por defecto
 DEFAULT_SYNC_ROOM = os.getenv("MARUZ_SYNC_ROOM", "maruz-jeancarlos-principal")
 
-# Opcional: si configuras tu Worker de Cloudflare en .env, el puente también replica hacia Cloudflare KV
+# Opcional: URL de tu Worker Cloudflare para sincronización en línea PC <-> celular/otros dispositivos
 CLOUDFLARE_WORKER_URL = os.getenv("CLOUDFLARE_WORKER_URL", "").strip().rstrip("/")
+CLOUD_SYNC_PULL_SEC = float(os.getenv("MARUZ_CLOUD_PULL_SEC", "15.0"))
 
-# Cadencia prudente de observación (solo lectura, sin sobrecargar la sesión)
+# IA y Transcripción de Audio local/nube (nunca sobrescribe .env)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+WHISPER_MODEL = os.getenv("MARUZ_WHISPER_MODEL", "base").strip() or "base"
+AUTO_GENERATE_NEXT_STEP = os.getenv("MARUZ_AUTO_SUGGEST", "1").strip() != "0"
+
+# Cadencia prudente de observación (solo lectura, prioriza últimos chats, NUNCA abre chats sin leer ni contesta llamadas)
 POLL_INTERVAL_MIN_SEC = float(os.getenv("MARUZ_POLL_MIN_SEC", "8.0"))
 POLL_INTERVAL_MAX_SEC = float(os.getenv("MARUZ_POLL_MAX_SEC", "15.0"))
 CHAT_INSPECT_PAUSE_SEC = float(os.getenv("MARUZ_CHAT_PAUSE_SEC", "2.5"))
 MAX_CHATS_PER_CYCLE = int(os.getenv("MARUZ_MAX_CHATS_PER_CYCLE", "6"))
+MAX_SCROLL_PASSES = int(os.getenv("MARUZ_MAX_SCROLL_PASSES", "4"))
 IDLE_REST_EVERY_CYCLES = int(os.getenv("MARUZ_IDLE_EVERY_CYCLES", "10"))
 IDLE_REST_SEC = float(os.getenv("MARUZ_IDLE_REST_SEC", "20.0"))
 

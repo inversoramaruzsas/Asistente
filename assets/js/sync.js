@@ -82,11 +82,18 @@ window.MARUZ_SYNC = (() => {
       if (!prev) {
         byId.set(m.id, { ...m });
       } else {
-        // Preserva imágenes y outcomes/calibración más completos
+        // Preserva imágenes, audios, resolved y calibración más completos
         byId.set(m.id, {
           ...prev,
           ...m,
           imageDataUrl: m.imageDataUrl || prev.imageDataUrl || null,
+          audioUrl: m.audioUrl || prev.audioUrl || "",
+          audioDataUrl: m.audioDataUrl || prev.audioDataUrl || null,
+          audioMime: m.audioMime || prev.audioMime || "",
+          audioEngine: m.audioEngine || prev.audioEngine || "",
+          isAudio: Boolean(m.isAudio || prev.isAudio),
+          resolved: Boolean(m.resolved || prev.resolved),
+          resolvedAt: m.resolvedAt || prev.resolvedAt || null,
           outcome: m.outcome || prev.outcome || null,
           usedOption: m.usedOption || prev.usedOption || null,
           feedbackNote: m.feedbackNote || prev.feedbackNote || ""
@@ -116,7 +123,6 @@ window.MARUZ_SYNC = (() => {
       const loc = localById.get(id);
       const rem = remoteById.get(id);
       if (loc && !rem) {
-        // Si local es solo un cliente demo sin tocar y remoto ya tiene datos reales, no duplicar demos
         if (loc.isDemo && remoteData.clients.some((rc) => !rc.isDemo)) continue;
         mergedClients.push(loc);
       } else if (!loc && rem) {
@@ -130,6 +136,7 @@ window.MARUZ_SYNC = (() => {
           ...other,
           ...winner,
           pendingWaInbound: winner.pendingWaInbound !== undefined ? winner.pendingWaInbound : other.pendingWaInbound || null,
+          lastResolvedAt: winner.lastResolvedAt || other.lastResolvedAt || null,
           messages: mergeMessages(loc.messages, rem.messages)
         });
       }
@@ -189,7 +196,6 @@ window.MARUZ_SYNC = (() => {
         syncRoomKey: decoded.rk || currentAiConfig.syncRoomKey || DEFAULT_ROOM_KEY,
         enforceQuoteRule: decoded.qr !== false
       };
-      // Limpia el hash de la barra de direcciones inmediatamente para proteger la API Key
       try {
         history.replaceState(null, "", window.location.pathname + window.location.search);
       } catch {
@@ -210,14 +216,21 @@ window.MARUZ_SYNC = (() => {
 
   async function pushToCloud({ workerBase, state, aiConfig }) {
     const room = getRoomKey(aiConfig);
-    // Reduce imágenes gigantes antes de subir a KV (límite cómodo para sync rápido)
+    // Reduce adjuntos pesados antes de subir a KV (conserva siempre texto, transcripciones y audioUrl)
     const syncClients = (state.clients || []).map((c) => ({
       ...c,
-      messages: (c.messages || []).map((m) =>
-        m.imageDataUrl && m.imageDataUrl.length > 140000
-          ? { ...m, imageDataUrl: null, hadImage: true }
-          : m
-      )
+      messages: (c.messages || []).map((m) => {
+        const next = { ...m };
+        if (next.imageDataUrl && next.imageDataUrl.length > 140000) {
+          next.imageDataUrl = null;
+          next.hadImage = true;
+        }
+        if (next.audioDataUrl && next.audioDataUrl.length > 180000) {
+          next.audioDataUrl = null;
+          next.hadAudioBlob = true;
+        }
+        return next;
+      })
     }));
 
     const encryptedAiConfig = aiConfig?.apiKey || aiConfig?.provider !== "auto"

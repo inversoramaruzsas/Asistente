@@ -56,13 +56,19 @@ def _cdp_is_alive(port: int) -> bool:
         return False
 
 
-def _launch_isolated_chrome() -> bool:
+def launch_isolated_chrome(open_app_tab: bool = True) -> bool:
+    """
+    Lanza UNA sola ventana de Chrome con perfil dedicado (asistente_chrome_profile, CDP 9335)
+    conteniendo el App Asistente Maruz y WhatsApp Web juntos (nunca abre Edge ni tu Chrome normal).
+    """
     if _cdp_is_alive(config.CHROME_CDP_PORT):
         return True
     exe = _find_chrome_executable()
     if not exe:
         return False
     config.CHROME_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    app_url = f"http://{config.BRIDGE_HOST}:{config.BRIDGE_PORT}"
+    urls = [app_url, config.WHATSAPP_WEB_URL] if open_app_tab else [config.WHATSAPP_WEB_URL]
     cmd = [
         exe,
         f"--remote-debugging-port={config.CHROME_CDP_PORT}",
@@ -70,19 +76,21 @@ def _launch_isolated_chrome() -> bool:
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-timer-throttling",
-        "--mute-audio",
-        "--window-size=1160,840",
-        config.WHATSAPP_WEB_URL,
+        "--window-size=1220,860",
+        *urls,
     ]
     creationflags = 0
     if os.name == "nt":
         creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
-    for _ in range(25):
+    for _ in range(30):
         if _cdp_is_alive(config.CHROME_CDP_PORT):
             return True
         time.sleep(0.5)
     return False
+
+
+_launch_isolated_chrome = launch_isolated_chrome
 
 
 class WhatsAppBridgeWorker:
@@ -601,8 +609,16 @@ class WhatsAppBridgeWorker:
         conv["messages"] = enriched_messages
         return conv
 
+    def _mute_whatsapp_tab(self, page) -> None:
+        try:
+            page.evaluate(
+                "() => { document.querySelectorAll('audio, video').forEach((el) => { try { el.muted = true; el.volume = 0; } catch {} }); }"
+            )
+        except Exception:
+            pass
+
     def _run_loop(self) -> None:
-        if not _launch_isolated_chrome():
+        if not launch_isolated_chrome(open_app_tab=True):
             self._set_state(
                 "error",
                 "No se encontró Google Chrome instalado o no respondió en el puerto CDP 9335. Verifica CHROME_PATH en bridge/.env.",
@@ -613,16 +629,36 @@ class WhatsAppBridgeWorker:
             with sync_playwright() as p:
                 browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{config.CHROME_CDP_PORT}")
                 context = browser.contexts[0] if browser.contexts else browser.new_context()
+
+                app_url = f"http://{config.BRIDGE_HOST}:{config.BRIDGE_PORT}"
+                app_page = None
                 page = None
                 for pg in context.pages:
-                    if "web.whatsapp.com" in (pg.url or ""):
+                    u = pg.url or ""
+                    if "web.whatsapp.com" in u:
                         page = pg
-                        break
+                    elif f":{config.BRIDGE_PORT}" in u:
+                        app_page = pg
+
+                if app_page is None:
+                    app_page = context.new_page()
+                    try:
+                        app_page.goto(app_url, wait_until="domcontentloaded", timeout=25000)
+                    except Exception:
+                        pass
+
                 if page is None:
                     page = context.new_page()
                     page.goto(config.WHATSAPP_WEB_URL, wait_until="domcontentloaded", timeout=45000)
 
+                # Dejar al frente la pestaña de Asistente Maruz dentro del mismo Chrome dedicado
+                try:
+                    app_page.bring_to_front()
+                except Exception:
+                    pass
+
                 while not self._stop_event.is_set():
+                    self._mute_whatsapp_tab(page)
                     try:
                         pane_visible = page.locator("#pane-side").is_visible(timeout=800)
                     except Exception:
@@ -633,15 +669,16 @@ class WhatsAppBridgeWorker:
                         if qr:
                             self._set_state(
                                 "awaiting_qr",
-                                "Escanea este QR oficial desde WhatsApp Business → Dispositivos vinculados → Vincular dispositivo.",
+                                "Escanea este QR oficial desde WhatsApp Business → Dispositivos vinculados → Vincular dispositivo (o directamente en la pestaña WhatsApp Web de este mismo Chrome).",
                                 qr_data_url=qr,
                             )
                         else:
-                            self._set_state("starting", "Cargando WhatsApp Web en Chrome aislado...")
+                            self._set_state("starting", "Cargando WhatsApp Web en este mismo Chrome dedicado...")
                         self._wait_interruptible(2.5)
                         continue
 
                     if self._has_incoming_call(page):
+                        self._mute_whatsapp_tab(page)
                         with self._lock:
                             self.calls_ignored_count += 1
                         self._set_state(
@@ -653,7 +690,7 @@ class WhatsAppBridgeWorker:
 
                     self._set_state(
                         "connected",
-                        "Sesión activa (Solo lectura · Sin abrir no leídos · Sin contestar llamadas). Escaneando últimos chats...",
+                        "Sesión activa en Chrome dedicado (Solo lectura · Sin abrir no leídos · Sin contestar llamadas). Priorizando Nuevos + Resueltos...",
                     )
                     self._scan_once(page)
 

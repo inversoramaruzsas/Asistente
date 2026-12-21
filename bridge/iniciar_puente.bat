@@ -1,25 +1,25 @@
 @echo off
 chcp 65001 >nul
-title Asistente Maruz - Puente Local SQLite + Chrome WhatsApp Web
+title Asistente Maruz - Puente Nativo Chrome Dedicado (CDP 9335)
 cd /d "%~dp0"
 
 set "PY=C:\Users\proye\AppData\Local\Python\pythoncore-3.15-64\python.exe"
 if not exist "%PY%" set "PY=python"
 
-echo ================================================================
-echo   ASISTENTE MARUZ · PUENTE LOCAL (SQLite + Chrome CDP 9335)
-echo   - No interfiere con tu bot de Meta (puerto 9333)
-echo   - Modo SOLO LECTURA en WhatsApp Web oficial
-echo   - Sincroniza clientes y API Key entre todos los navegadores
-echo ================================================================
+echo ======================================================================
+echo   ASISTENTE MARUZ · TODO EN UN SOLO CHROME DEDICADO (CDP 9335)
+echo   - Nunca abre Edge ni toca tu Chrome personal ni tu bot Meta (9333)
+echo   - Pestana 1: App Asistente Maruz (http://127.0.0.1:8765)
+echo   - Pestana 2: WhatsApp Web QR (Solo lectura · Sin abrir no leidos)
+echo   - Atajo global: Ctrl + Shift (izquierdo) + Alt + S
+echo ======================================================================
 echo.
 
 "%PY%" -c "import playwright" >nul 2>&1
 if errorlevel 1 (
-    echo [Aviso] Instalando playwright para conectar el Chrome aislado...
+    echo [Aviso] Instalando playwright para conectar el Chrome dedicado...
     "%PY%" -m pip install -r requirements.txt
 )
 
-start "" cmd /c "timeout /t 2 /nobreak >nul && start http://127.0.0.1:8765"
 "%PY%" puente_maruz.py
 pause

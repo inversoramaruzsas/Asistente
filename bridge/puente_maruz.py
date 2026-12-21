@@ -377,6 +377,12 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+def _auto_launch_chrome_profile() -> None:
+    import time
+    time.sleep(0.7)
+    _WORKER.start(room_key=config.DEFAULT_SYNC_ROOM)
+
+
 def main() -> None:
     if not acquire_single_instance_lock():
         print(f"[Puente Maruz] Ya existe una instancia activa en http://{config.BRIDGE_HOST}:{config.BRIDGE_PORT}")
@@ -385,16 +391,21 @@ def main() -> None:
     database.init_db()
     config.AUDIO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     server = ThreadingHTTPServer((config.BRIDGE_HOST, config.BRIDGE_PORT), MaruzBridgeHandler)
-    print("=" * 68)
-    print("  ASISTENTE MARUZ · PUENTE LOCAL SQLITE + CHROME WHATSAPP WEB")
+    print("=" * 70)
+    print("  ASISTENTE MARUZ · TODO EN CHROME DEDICADO (SIN EDGE · SIN API KEY)")
     print(f"  App local:      http://{config.BRIDGE_HOST}:{config.BRIDGE_PORT}")
-    print(f"  Chrome CDP:     puerto {config.CHROME_CDP_PORT} (perfil asistente_chrome_profile)")
+    print(f"  Chrome perfil:  {config.CHROME_PROFILE_DIR} (CDP {config.CHROME_CDP_PORT})")
     print(f"  Base SQLite:    {config.DB_PATH}")
-    print(f"  Audio/Whisper:  {'faster-whisper LOCAL OK' if audio_transcriber.is_faster_whisper_available() else 'Gemini/Nube o instalar faster-whisper'}")
-    print(f"  Nube online:    {config.CLOUDFLARE_WORKER_URL or 'Solo local PC (configura CLOUDFLARE_WORKER_URL en .env para celular)'}")
+    print(f"  Audio/Whisper:  {'faster-whisper LOCAL OK' if audio_transcriber.is_faster_whisper_available() else 'Nativo WhatsApp / Whisper opcional'}")
+    print(f"  Nube online:    {config.CLOUDFLARE_WORKER_URL or 'Local PC (configura CLOUDFLARE_WORKER_URL en .env para otro dispositivo)'}")
     print("  Protecciones:   SOLO LECTURA | NO abre chats sin leer | NO contesta llamadas")
-    print("=" * 68)
+    print("  Atajo Windows:  Ctrl + Shift (izquierdo) + Alt + S (NO inicia con Windows)")
+    print("=" * 70)
     sys.stdout.flush()
+
+    if config.AUTO_START_CHROME and "--no-browser" not in sys.argv:
+        import threading
+        threading.Thread(target=_auto_launch_chrome_profile, name="MaruzAutoChrome", daemon=True).start()
 
     try:
         server.serve_forever()

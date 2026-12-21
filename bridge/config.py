@@ -36,6 +36,8 @@ BRIDGE_HOST = os.getenv("MARUZ_BRIDGE_HOST", "127.0.0.1")
 BRIDGE_PORT = int(os.getenv("MARUZ_BRIDGE_PORT", "8765"))
 CHROME_CDP_PORT = int(os.getenv("MARUZ_CHROME_CDP_PORT", "9335"))
 LOCK_PORT = int(os.getenv("MARUZ_BRIDGE_LOCK_PORT", "59335"))
+HOTKEY_LOCK_PORT = int(os.getenv("MARUZ_HOTKEY_LOCK_PORT", "59336"))
+AUTO_START_CHROME = os.getenv("MARUZ_AUTO_START_CHROME", "1").strip() != "0"
 
 # Rutas locales
 CHROME_PROFILE_DIR = BASE_DIR / "asistente_chrome_profile"

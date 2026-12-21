@@ -424,3 +424,79 @@ def correlate_whatsapp_message(
             "autoSuggested": auto_suggested,
             "unreadProtected": bool(unread_protected),
         }
+
+
+def run_app_self_review(room_key: str, max_updates: int = 3) -> Dict[str, Any]:
+    """
+    Revisión interna 100% local en SQLite (mientras WhatsApp Web está en pausa):
+    - Revisa los propios chats del app sin tocar WhatsApp Web.
+    - Afina el proyecto detectado a partir del historial de conversación.
+    - Genera recomendaciones de próximo paso para clientes activos cuyo último mensaje
+      del cliente aún no tenga una sugerencia generada posterior.
+    """
+    import auto_suggester
+
+    with _LOCK:
+        state = get_room_state(room_key)
+        if not state or not isinstance(state.get("clients"), list):
+            return {"reviewed": 0, "updatedProjects": 0, "generatedSuggestions": 0, "changed": False}
+
+        now_iso = _utc_now_iso()
+        reviewed = 0
+        updated_projects = 0
+        generated_suggestions = 0
+        changed = False
+
+        for client in state["clients"]:
+            if not isinstance(client, dict) or client.get("isDemo"):
+                continue
+            reviewed += 1
+            msgs = client.get("messages") or []
+            if not msgs:
+                continue
+
+            # 1) Afinar proyecto detectado con base en los mensajes recientes del chat
+            combined = " ".join(str(m.get("text") or "") for m in msgs[-10:])
+            detected = auto_suggester.detect_project(combined, client.get("projectId") or "shalom")
+            if detected and detected.get("id") and detected["id"] != client.get("projectId"):
+                client["projectId"] = detected["id"]
+                client["updatedAt"] = now_iso
+                updated_projects += 1
+                changed = True
+
+            # 2) Completar sugerencias faltantes para clientes activos (no cerrados, no resueltos, no en pausa)
+            if generated_suggestions >= max_updates:
+                continue
+            if client.get("stage") in ("cerrado", "resuelto", "pausa"):
+                continue
+
+            meaningful = [
+                m for m in msgs if m.get("role") in ("client", "history_client", "context", "assistant", "history_advisor")
+            ]
+            if not meaningful:
+                continue
+            last_meaningful = meaningful[-1]
+            if last_meaningful.get("role") in ("client", "history_client", "context"):
+                try:
+                    suggestion_msg = auto_suggester.generate_next_step(client)
+                    suggestion_msg["generatedDuringPause"] = True
+                    msgs.append(suggestion_msg)
+                    if isinstance(client.get("pendingWaInbound"), dict):
+                        client["pendingWaInbound"]["suggestionReady"] = True
+                    client["updatedAt"] = now_iso
+                    generated_suggestions += 1
+                    changed = True
+                except Exception:
+                    pass
+
+        if changed:
+            state["updatedAt"] = now_iso
+            save_room_state(room_key, state, merge_existing=False)
+
+        return {
+            "reviewed": reviewed,
+            "updatedProjects": updated_projects,
+            "generatedSuggestions": generated_suggestions,
+            "changed": changed,
+        }
+

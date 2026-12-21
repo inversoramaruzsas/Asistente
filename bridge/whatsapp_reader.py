@@ -114,9 +114,14 @@ class WhatsAppBridgeWorker:
         self.auto_suggestions_generated: int = 0
         self.unread_protected_count: int = 0
         self.calls_ignored_count: int = 0
+        self.app_reviews_done: int = 0
+        self.in_pause_mode: bool = False
         self.cycle_count: int = 0
-        # Memoria de última firma vista por chat para no re-abrir chats ya escaneados sin cambios
+        self.cycles_since_rest: int = 0
+        self.next_rest_threshold: int = random.randint(config.REST_EVERY_MIN_CYCLES, config.REST_EVERY_MAX_CYCLES)
+        # Memoria de última firma vista y último timestamp de apertura (cooldown por chat)
         self._last_seen_row_sig: Dict[str, str] = {}
+        self._last_opened_at: Dict[str, float] = {}
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -124,6 +129,7 @@ class WhatsAppBridgeWorker:
                 "ok": True,
                 "status": self.status,
                 "detail": self.status_detail,
+                "inPauseMode": self.in_pause_mode,
                 "playwrightAvailable": PLAYWRIGHT_AVAILABLE,
                 "chromeFound": bool(_find_chrome_executable()),
                 "cdpPort": config.CHROME_CDP_PORT,
@@ -134,16 +140,25 @@ class WhatsAppBridgeWorker:
                 "messagesSynced": self.messages_synced,
                 "audiosTranscribed": self.audios_transcribed,
                 "autoSuggestionsGenerated": self.auto_suggestions_generated,
+                "appReviewsDone": self.app_reviews_done,
                 "unreadProtectedCount": self.unread_protected_count,
                 "callsIgnoredCount": self.calls_ignored_count,
                 "whisperAvailable": audio_transcriber.is_faster_whisper_available(),
                 "geminiConfigured": bool(config.GEMINI_API_KEY),
                 "cloudMirrorConfigured": bool(config.CLOUDFLARE_WORKER_URL),
+                "cadence": {
+                    "chatsPerCycle": [config.CHATS_PER_CYCLE_MIN, config.CHATS_PER_CYCLE_MAX],
+                    "pollSec": [config.POLL_INTERVAL_MIN_SEC, config.POLL_INTERVAL_MAX_SEC],
+                    "restEveryCycles": [config.REST_EVERY_MIN_CYCLES, config.REST_EVERY_MAX_CYCLES],
+                    "restDurationSec": [config.REST_DURATION_MIN_SEC, config.REST_DURATION_MAX_SEC],
+                    "chatCooldownSec": config.CHAT_COOLDOWN_SEC,
+                },
                 "guards": {
                     "neverOpenUnread": True,
                     "neverAnswerCalls": True,
                     "readOnlyMode": True,
                     "autoSuggest": config.AUTO_GENERATE_NEXT_STEP,
+                    "passiveAudio": not config.AUTO_PLAY_AUDIO_ON_SCAN,
                 },
                 "roomKey": self.room_key,
                 "recentEvents": database.get_recent_whatsapp_events(12),
@@ -445,12 +460,11 @@ class WhatsAppBridgeWorker:
 
     def _extract_audio_blob_from_bubble(self, page, bubble_index: int) -> Tuple[Optional[bytes], str, str]:
         """
-        Extrae los bytes de una nota de voz en un chat YA LEÍDO (con audio silenciado para no molestar)
-        y lee cualquier transcripción nativa de WhatsApp Web si ya está visible.
+        Lee cualquier transcripción nativa de WhatsApp Web o <audio src="blob:..."> ya cargado
+        sin auto-reproducir audios en ráfaga (Opción B conservadora).
         """
-        # 1) Primero intentar leer transcripción nativa o <audio src="blob:..."> ya montado
         read_script = """
-        async (idx) => {
+        async ({ idx, allowPlay }) => {
           const main = document.querySelector('#main');
           if (!main) return null;
           const nodes = Array.from(main.querySelectorAll('div.message-in, div.message-out'));
@@ -485,25 +499,27 @@ class WhatsAppBridgeWorker:
             return { ...(got || {}), domTranscript };
           }
 
-          // Si el <audio> solo se descifra al pulsar Play en un chat YA LEÍDO, activarlo silenciado brevemente
-          const playBtn = node.querySelector(
-            'button[aria-label*="Reproducir"], button[aria-label*="Play"], [data-testid="audio-play"], [data-icon="audio-play"]'
-          );
-          if (playBtn) {
-            playBtn.click();
-            await new Promise((r) => setTimeout(r, 1100));
-            const allAudios = Array.from(document.querySelectorAll('audio'));
-            allAudios.forEach((a) => { try { a.muted = true; a.volume = 0; a.pause(); } catch {} });
-            audioEl = node.querySelector('audio') || allAudios.find((a) => a.src && a.src.startsWith('blob:'));
-            const got = await fetchBlob(audioEl);
-            return { ...(got || {}), domTranscript };
+          // Solo pulsa Play si MARUZ_AUTO_PLAY_AUDIO=1 (desactivado por defecto en Opción B)
+          if (allowPlay) {
+            const playBtn = node.querySelector(
+              'button[aria-label*="Reproducir"], button[aria-label*="Play"], [data-testid="audio-play"], [data-icon="audio-play"]'
+            );
+            if (playBtn) {
+              playBtn.click();
+              await new Promise((r) => setTimeout(r, 1100));
+              const allAudios = Array.from(document.querySelectorAll('audio'));
+              allAudios.forEach((a) => { try { a.muted = true; a.volume = 0; a.pause(); } catch {} });
+              audioEl = node.querySelector('audio') || allAudios.find((a) => a.src && a.src.startsWith('blob:'));
+              const got = await fetchBlob(audioEl);
+              return { ...(got || {}), domTranscript };
+            }
           }
 
           return { domTranscript };
         }
         """
         try:
-            res = page.evaluate(read_script, bubble_index)
+            res = page.evaluate(read_script, {"idx": bubble_index, "allowPlay": config.AUTO_PLAY_AUDIO_ON_SCAN})
             if not isinstance(res, dict):
                 return None, "audio/ogg", ""
             dom_tr = str(res.get("domTranscript") or "").strip()
@@ -688,17 +704,27 @@ class WhatsAppBridgeWorker:
                         self._wait_interruptible(4.0)
                         continue
 
+                    with self._lock:
+                        self.in_pause_mode = False
                     self._set_state(
                         "connected",
-                        "Sesión activa en Chrome dedicado (Solo lectura · Sin abrir no leídos · Sin contestar llamadas). Priorizando Nuevos + Resueltos...",
+                        "Escaneando últimos chats en WhatsApp Web (Opción B: 1–5 chats/ciclo · Solo lectura · Sin abrir no leídos).",
                     )
                     self._scan_once(page)
 
                     self.cycle_count += 1
-                    wait_sec = random.uniform(config.POLL_INTERVAL_MIN_SEC, config.POLL_INTERVAL_MAX_SEC)
-                    if self.cycle_count % max(1, config.IDLE_REST_EVERY_CYCLES) == 0:
-                        wait_sec = max(wait_sec, config.IDLE_REST_SEC)
-                    self._wait_interruptible(wait_sec)
+                    self.cycles_since_rest += 1
+                    is_extended_rest = self.cycles_since_rest >= self.next_rest_threshold
+                    if is_extended_rest:
+                        wait_sec = random.uniform(config.REST_DURATION_MIN_SEC, config.REST_DURATION_MAX_SEC)
+                        self.cycles_since_rest = 0
+                        self.next_rest_threshold = random.randint(
+                            config.REST_EVERY_MIN_CYCLES, config.REST_EVERY_MAX_CYCLES
+                        )
+                    else:
+                        wait_sec = random.uniform(config.POLL_INTERVAL_MIN_SEC, config.POLL_INTERVAL_MAX_SEC)
+
+                    self._pause_and_review_app(wait_sec, is_extended_rest=is_extended_rest)
 
                 try:
                     browser.close()
@@ -707,16 +733,64 @@ class WhatsAppBridgeWorker:
         except Exception as err:
             self._set_state("error", f"Error en puente Chrome: {err}")
 
-    def _classify_row_priority(self, row: Dict[str, Any], stage_map: Dict[str, Dict[str, str]]) -> Tuple[int, str]:
+    def _pause_and_review_app(self, wait_sec: float, is_extended_rest: bool = False) -> None:
         """
-        Clasifica cada chat visible en #pane-side según tu orden de prioridad:
+        Mientras WhatsApp Web está en pausa (sin tocar su DOM), opera únicamente
+        sobre los propios chats del app en SQLite: revisa memoria, afina proyecto
+        y genera recomendaciones pendientes.
+        """
+        with self._lock:
+            self.in_pause_mode = True
+        secs = int(round(wait_sec))
+        rest_label = "Descanso largo" if is_extended_rest else "Pausa entre pasadas"
+        self._set_state(
+            "connected",
+            f"⏸️ {rest_label} en WhatsApp ({secs}s) · Revisando y actualizando tus chats propios del app...",
+        )
+
+        # Ejecutar revisión local en SQLite (cero tráfico a WhatsApp Web)
+        try:
+            review = database.run_app_self_review(self.room_key, max_updates=3)
+            with self._lock:
+                self.app_reviews_done += 1
+                self.auto_suggestions_generated += int(review.get("generatedSuggestions") or 0)
+            if review.get("changed") and config.CLOUDFLARE_WORKER_URL:
+                self.sync_cloud_bidirectional(push_after=True)
+            extra = (
+                f" ({review.get('generatedSuggestions', 0)} recomendaciones, {review.get('updatedProjects', 0)} proyectos ajustados)"
+                if review.get("changed")
+                else f" ({review.get('reviewed', 0)} chats del app al día)"
+            )
+            self._set_state(
+                "connected",
+                f"⏸️ {rest_label} en WhatsApp ({secs}s) · App revisado{extra}.",
+            )
+        except Exception:
+            pass
+
+        self._wait_interruptible(wait_sec)
+        with self._lock:
+            self.in_pause_mode = False
+
+    def _classify_row_priority(
+        self,
+        row: Dict[str, Any],
+        stage_map: Dict[str, Dict[str, str]],
+        now_ts: Optional[float] = None,
+    ) -> Tuple[int, str]:
+        """
+        Clasifica cada chat visible en #pane-side (Opción B conservadora con cooldown):
         0 = Chat NUEVO (aún no existe en el app)
-        1 = Chat marcado como 'resuelto' en el app (entramos a revisar si el cliente respondió)
+        1 = Chat marcado como 'resuelto' en el app (inmediato si cambió la vista previa;
+            si no cambió, espera el enfriamiento por chat para no re-abrirlo en bucle)
         2 = Chat existente con vista previa nueva
-        3 = Chat existente ya visto sin cambios
+        3 = Chat existente ya visto sin cambios (omitido)
         """
         title = row.get("title", "")
         preview = row.get("preview", "")
+        row_sig = f"{title}|{preview}|{'U' if row.get('hasUnread') else 'R'}"
+        sig_changed = self._last_seen_row_sig.get(title) != row_sig
+
         phone_id = database.normalize_phone_id(title)
         by_id = stage_map.get("byId", {})
         by_name = stage_map.get("byName", {})
@@ -727,13 +801,21 @@ class WhatsAppBridgeWorker:
         elif title.strip().lower() in by_name:
             stage = by_name[title.strip().lower()]
 
-        if stage is None:
-            return 0, "new"
-        if stage == "resuelto":
-            return 1, "resuelto"
+        now_val = now_ts if now_ts is not None else time.time()
+        last_opened = self._last_opened_at.get(title, 0.0)
+        cooldown_ready = (now_val - last_opened) >= config.CHAT_COOLDOWN_SEC
 
-        row_sig = f"{title}|{preview}|{'U' if row.get('hasUnread') else 'R'}"
-        if self._last_seen_row_sig.get(title) != row_sig:
+        if stage is None:
+            if not sig_changed and (row.get("hasUnread") or not cooldown_ready):
+                return 3, "cooldown"
+            return 0, "new"
+
+        if stage == "resuelto":
+            if sig_changed or cooldown_ready:
+                return 1, "resuelto"
+            return 3, "cooldown"
+
+        if sig_changed:
             return 2, "updated"
         return 3, "unchanged"
 
@@ -749,19 +831,21 @@ class WhatsAppBridgeWorker:
 
         rows = self._read_visible_chat_rows(page)
         stage_map = database.get_client_stage_map(self.room_key)
+        now_ts = time.time()
 
         # Ordenar priorizando: (0) chats NUEVOS, (1) chats en 'resuelto', (2) chats con novedad; conservando recencia
         candidates: List[Tuple[int, int, str, Dict[str, Any]]] = []
         for idx, row in enumerate(rows):
             if row.get("isGroup") or not row.get("title"):
                 continue
-            prio, reason = self._classify_row_priority(row, stage_map)
+            prio, reason = self._classify_row_priority(row, stage_map, now_ts=now_ts)
             if prio == 3:
                 continue
             candidates.append((prio, idx, reason, row))
         candidates.sort(key=lambda item: (item[0], item[1]))
 
-        for prio, _idx, reason, row in candidates[: config.MAX_CHATS_PER_CYCLE]:
+        cycle_limit = random.randint(config.CHATS_PER_CYCLE_MIN, config.CHATS_PER_CYCLE_MAX)
+        for prio, _idx, reason, row in candidates[:cycle_limit]:
             if self._stop_event.is_set() or self._has_incoming_call(page):
                 break
 
@@ -793,15 +877,15 @@ class WhatsAppBridgeWorker:
                             self.messages_synced += 1
                             if res.get("autoSuggested"):
                                 self.auto_suggestions_generated += 1
-                        # Actualizar app en línea inmediatamente chat por chat
                         if config.CLOUDFLARE_WORKER_URL:
                             self.sync_cloud_bidirectional(push_after=True)
                 continue
 
-            # REGLA 2: CHAT YA LEÍDO (nuevo, resuelto o actualizado) -> abrir, escanear completo + audios, generar opciones y pasar al siguiente
+            # REGLA 2: CHAT YA LEÍDO (nuevo, resuelto o actualizado) -> abrir, escanear completo + audios pasivos y generar opciones
             if not self._safe_open_read_chat(page, title):
                 continue
 
+            self._last_opened_at[title] = time.time()
             conv = self._read_full_open_conversation(page)
             self._last_seen_row_sig[title] = row_sig
 
@@ -815,7 +899,7 @@ class WhatsAppBridgeWorker:
 
                 # Si el chat estaba 'resuelto' y el último mensaje sigue siendo nuestro (outbound), no lo reabrimos
                 if reason == "resuelto" and last.get("direction") == "outbound":
-                    time.sleep(max(0.8, config.CHAT_INSPECT_PAUSE_SEC * 0.6))
+                    time.sleep(max(1.2, config.CHAT_INSPECT_PAUSE_SEC))
                     continue
 
                 res = database.correlate_whatsapp_message(
@@ -834,11 +918,10 @@ class WhatsAppBridgeWorker:
                         self.messages_synced += 1
                         if res.get("autoSuggested"):
                             self.auto_suggestions_generated += 1
-                    # Publicar al instante chat por chat para otros dispositivos
                     if config.CLOUDFLARE_WORKER_URL:
                         self.sync_cloud_bidirectional(push_after=True)
 
-            time.sleep(max(1.0, config.CHAT_INSPECT_PAUSE_SEC))
+            time.sleep(max(1.5, config.CHAT_INSPECT_PAUSE_SEC))
 
         with self._lock:
             self.last_scan_at = _utc_now()

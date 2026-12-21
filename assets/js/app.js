@@ -1623,13 +1623,13 @@
       const st = await stResp.json();
       const qr = qrResp.ok ? await qrResp.json() : {};
 
-      const statsLine = `Mensajes: <strong>${st.messagesSynced || 0}</strong> · Sugerencias auto: <strong>${st.autoSuggestionsGenerated || 0}</strong> · Audios transcritos: <strong>${st.audiosTranscribed || 0}</strong> · No leídos protegidos: <strong>${st.unreadProtectedCount || 0}</strong> · Whisper local: <strong>${st.whisperAvailable ? "ON" : "Opcional"}</strong> · Nube PC↔Cel: <strong>${st.cloudMirrorConfigured ? "ON" : "Local PC"}</strong>`;
+      const statsLine = `Mensajes: <strong>${st.messagesSynced || 0}</strong> · Sugerencias auto: <strong>${st.autoSuggestionsGenerated || 0}</strong> · Revisiones app (pausa): <strong>${st.appReviewsDone || 0}</strong> · Audios transcritos: <strong>${st.audiosTranscribed || 0}</strong> · No leídos protegidos: <strong>${st.unreadProtectedCount || 0}</strong> · Nube PC↔Cel: <strong>${st.cloudMirrorConfigured ? "ON" : "Local PC"}</strong>`;
 
       if (st.status === "connected") {
         statusBox.className = "status-box ok";
-        statusBox.innerHTML = `<strong>🟢 WhatsApp Web conectado (Solo lectura)</strong> · CDP <code>${st.cdpPort}</code> · ${statsLine}${st.lastScanAt ? ` · Último escaneo: ${escapeHtml(formatWaListTime(st.lastScanAt))}` : ""}.`;
+        statusBox.innerHTML = `<strong>${st.inPauseMode ? "⏸️ En pausa WhatsApp · Operando en App" : "🟢 WhatsApp Web conectado (Opción B · Solo lectura)"}</strong> · ${escapeHtml(st.detail || "")}<div style="margin-top:4px;">CDP <code>${st.cdpPort}</code> · ${statsLine}${st.lastScanAt ? ` · Último escaneo: ${escapeHtml(formatWaListTime(st.lastScanAt))}` : ""}</div>`;
         qrBox.innerHTML = `<strong style="color:var(--wa-green-dark);font-size:0.95rem;">✅ Sesión WhatsApp Business activa</strong>
-          <div class="hint">Escanea chats leídos completos + audios, genera próximo paso inmediato y respeta intactos los chats sin leer y llamadas.</div>`;
+          <div class="hint">Escanea 1–5 chats/ciclo (pausas 17–97 s y descanso 31–138 s cada 3–8 pasadas), respeta no leídos/llamadas y aprovecha cada pausa para revisar y actualizar tus chats del app.</div>`;
       } else if (st.status === "awaiting_qr" && qr.qrDataUrl) {
         statusBox.className = "status-box";
         statusBox.innerHTML = `<strong>🟡 Esperando escaneo de QR oficial</strong> · ${escapeHtml(st.detail || "")}`;

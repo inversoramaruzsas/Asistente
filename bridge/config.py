@@ -61,14 +61,20 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip() if USE_EXTERNAL_API_KEY
 WHISPER_MODEL = os.getenv("MARUZ_WHISPER_MODEL", "base").strip() or "base"
 AUTO_GENERATE_NEXT_STEP = os.getenv("MARUZ_AUTO_SUGGEST", "1").strip() != "0"
 
-# Cadencia prudente de observación (solo lectura, prioriza últimos chats, NUNCA abre chats sin leer ni contesta llamadas)
-POLL_INTERVAL_MIN_SEC = float(os.getenv("MARUZ_POLL_MIN_SEC", "8.0"))
-POLL_INTERVAL_MAX_SEC = float(os.getenv("MARUZ_POLL_MAX_SEC", "15.0"))
-CHAT_INSPECT_PAUSE_SEC = float(os.getenv("MARUZ_CHAT_PAUSE_SEC", "2.5"))
-MAX_CHATS_PER_CYCLE = int(os.getenv("MARUZ_MAX_CHATS_PER_CYCLE", "6"))
-MAX_SCROLL_PASSES = int(os.getenv("MARUZ_MAX_SCROLL_PASSES", "4"))
-IDLE_REST_EVERY_CYCLES = int(os.getenv("MARUZ_IDLE_EVERY_CYCLES", "10"))
-IDLE_REST_SEC = float(os.getenv("MARUZ_IDLE_REST_SEC", "20.0"))
+# Cadencia conservadora Opción B (solo lectura · NUNCA abre chats sin leer ni contesta llamadas)
+CHATS_PER_CYCLE_MIN = int(os.getenv("MARUZ_CHATS_MIN", "1"))
+CHATS_PER_CYCLE_MAX = int(os.getenv("MARUZ_CHATS_MAX", "5"))
+MAX_CHATS_PER_CYCLE = CHATS_PER_CYCLE_MAX
+POLL_INTERVAL_MIN_SEC = float(os.getenv("MARUZ_POLL_MIN_SEC", "17.0"))
+POLL_INTERVAL_MAX_SEC = float(os.getenv("MARUZ_POLL_MAX_SEC", "97.0"))
+REST_EVERY_MIN_CYCLES = int(os.getenv("MARUZ_REST_MIN_CYCLES", "3"))
+REST_EVERY_MAX_CYCLES = int(os.getenv("MARUZ_REST_MAX_CYCLES", "8"))
+REST_DURATION_MIN_SEC = float(os.getenv("MARUZ_REST_MIN_SEC", "31.0"))
+REST_DURATION_MAX_SEC = float(os.getenv("MARUZ_REST_MAX_SEC", "138.0"))
+CHAT_INSPECT_PAUSE_SEC = float(os.getenv("MARUZ_CHAT_PAUSE_SEC", "3.0"))
+CHAT_COOLDOWN_SEC = float(os.getenv("MARUZ_CHAT_COOLDOWN_SEC", "1200.0"))
+MAX_SCROLL_PASSES = int(os.getenv("MARUZ_MAX_SCROLL_PASSES", "3"))
+AUTO_PLAY_AUDIO_ON_SCAN = os.getenv("MARUZ_AUTO_PLAY_AUDIO", "0").strip() == "1"
 
 # Rutas probables de Chrome en Windows 11 / Linux
 CHROME_CANDIDATES = [

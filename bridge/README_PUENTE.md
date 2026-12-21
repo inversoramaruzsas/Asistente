@@ -13,6 +13,8 @@ Todo opera en **un solo Chrome con perfil dedicado** (`bridge\asistente_chrome_p
 2. **NO abre chats sin leer:** deja intactos los chats no leídos y solo captura su vista previa lateral.
 3. **NO contesta llamadas:** ignora llamadas/videollamadas entrantes sin pulsar ningún botón.
 4. **Prioridad de escaneo:** 1) chats **nuevos**, 2) chats marcados como **`Resuelto`** en el app (si el cliente respondió, retroalimenta el mismo ID y **quita la etiqueta `Resuelto`**), 3) resto de chats recientes, generando opciones de respuesta al instante chat por chat.
+5. **Ritmo conservador (Opción B):** procesa entre **1 y 5 chats por ciclo**, hace pausas entre pasadas de **17 a 97 s**, y cada **3 a 8 pasadas** realiza un descanso largo de **31 a 138 s**; además aplica un **enfriamiento de 20 min** por chat sin cambios (si llega novedad en la vista previa se atiende de inmediato) y **captura pasiva de audios** (sin pulsar *Play* automáticamente).
+6. **Trabajo productivo durante pausas:** mientras WhatsApp Web está en pausa (cero tráfico hacia WhatsApp), el puente revisa internamente los chats propios guardados en la app (SQLite) para detectar proyectos Maruz y completar recomendaciones pendientes.
 
 ## Arranque bajo demanda (NO se ejecuta al iniciar Windows)
 - **Atajo global:** **`Ctrl + Shift (izquierdo) + Alt + S`**

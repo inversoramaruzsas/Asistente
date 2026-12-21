@@ -89,17 +89,24 @@ window.MARUZ_ALERTS = (() => {
       const snippet = String(inbound.text).trim().slice(0, 140);
       const isReady = Boolean(inbound.suggestionReady);
       const isUnreadSafe = Boolean(inbound.unreadProtected);
-      const badge = isUnreadSafe
+      const isReopened = Boolean(inbound.reopenedFromResolved);
+      const badge = isReopened
+        ? "Respondió tras Resuelto"
+        : isUnreadSafe
         ? "WA No leído · Listo"
         : isReady
         ? "Próximo paso listo"
         : "Nuevo msg WhatsApp";
-      const tag = isUnreadSafe
+      const tag = isReopened
+        ? "🔔 Novedad tras Resuelto · Etiqueta retirada"
+        : isUnreadSafe
         ? "📲 WhatsApp (No leído protegido) · Próximo paso"
         : isReady
         ? "⚡ Nuevo WhatsApp · Próximo paso listo"
         : "📲 Nuevo WhatsApp · Sugerir respuesta";
-      const question = isReady
+      const question = isReopened
+        ? `${phoneDisplay} (${projName}) respondió después de haberlo marcado como Resuelto: "${snippet}". Quité la etiqueta Resuelto y ya dejé listas nuevas opciones de respuesta.`
+        : isReady
         ? `Nuevo mensaje de ${phoneDisplay} (${projName}): "${snippet}". Ya generé la recomendación de próximo paso lista para copiar y pegar.`
         : `Llegó mensaje de ${phoneDisplay} (${projName}): "${snippet}". ¿Genero la recomendación de respuesta y siguiente paso para copiar?`;
 

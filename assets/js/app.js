@@ -260,10 +260,21 @@
         ai: Boolean(found.ai),
         kv: Boolean(found.kv),
         bridge: Boolean(found.bridge),
+        antigravityLocal: Boolean(found.antigravityLocal),
+        engineLabel: found.engineLabel || "",
         baseUrl: foundBase
       };
     } else {
-      cloudHealth = { ok: false, platform: "", ai: false, kv: false, bridge: false, baseUrl: "" };
+      cloudHealth = {
+        ok: false,
+        platform: "",
+        ai: false,
+        kv: false,
+        bridge: false,
+        antigravityLocal: false,
+        engineLabel: "",
+        baseUrl: ""
+      };
     }
 
     updateAiPill();
@@ -274,30 +285,33 @@
   }
 
   function getEffectiveEngineLabel() {
+    if (cloudHealth.platform === "local-bridge") {
+      return cloudHealth.antigravityLocal ? "Antigravity PC" : "Motor Local PC";
+    }
     const eff = ENGINE.resolveProvider(aiConfig, cloudHealth.ai);
     if (!ENGINE.hasRealAiConfigured(aiConfig, cloudHealth.ai)) {
-      return "Activar IA";
+      return "Modo Copiar";
     }
-    if (eff === "cloudflare") {
-      return cloudHealth.platform === "local-bridge" ? "IA · Gemini PC" : "IA · Cloudflare";
-    }
+    if (eff === "cloudflare") return "IA · Nube";
     if (eff === "gemini") return "IA · Gemini";
     if (eff === "openai") return "IA · OpenAI";
     if (eff === "groq") return "IA · Groq";
     if (eff === "openrouter") return "IA · OpenRouter";
-    return "IA Real";
+    return "IA Activa";
   }
 
   function updateAiPill() {
-    const isReal = ENGINE.hasRealAiConfigured(aiConfig, cloudHealth.ai);
+    const isBridgeActive = cloudHealth.platform === "local-bridge";
+    const isReal = isBridgeActive || ENGINE.hasRealAiConfigured(aiConfig, cloudHealth.ai);
     $("aiPillText").textContent = getEffectiveEngineLabel();
     const pill = $("btnOpenAiQuick");
     pill.classList.toggle("is-live", isReal);
-    pill.classList.toggle("is-warn", !isReal);
+    pill.classList.toggle("is-warn", false);
 
+    // No molestar con avisos de API Key: en PC corre nativo sin API Key y en otros dispositivos opera en modo consulta/copia
     const banner = $("aiOfflineBanner");
     if (banner) {
-      banner.style.display = isReal ? "none" : "flex";
+      banner.style.display = "none";
     }
   }
 
@@ -1545,25 +1559,17 @@
 
     const box = $("cfHealthBox");
     if (cloudHealth.ok && cloudHealth.platform === "local-bridge") {
-      if (cloudHealth.ai) {
-        box.className = "status-box ok";
-        box.innerHTML = `<strong>✅ IA Real en tu Puente Local PC activa (Gemini + Visión desde tu .env)</strong> · No necesitas pegar API Key aquí · SQLite Sync: <strong>ON</strong>.`;
-      } else if (aiConfig.apiKey) {
-        box.className = "status-box ok";
-        box.innerHTML = `<strong>✅ API Key guardada (${getEffectiveEngineLabel()}) + Puente Local PC</strong> · SQLite Sync: <strong>ON</strong>.`;
-      } else {
-        box.className = "status-box";
-        box.innerHTML = `<strong>✅ Puente Local PC conectado (SQLite Sync: ON)</strong> · Pega una API Key de Gemini o configúrala en <code>bridge\\.env</code> para activar IA avanzada.`;
-      }
+      box.className = "status-box ok";
+      box.innerHTML = `<strong>✅ Modo Nativo PC activo (${cloudHealth.antigravityLocal ? "Antigravity Local" : "Motor Comercial Local"} · Sin API Key)</strong> · Escanea WhatsApp QR en este PC, genera respuestas al instante y guarda todo en SQLite.`;
     } else if (cloudHealth.ok) {
       box.className = "status-box ok";
-      box.innerHTML = `<strong>✅ IA Real en Cloudflare Workers activa</strong> · Llama 3.3 70B + Visión: <strong>${cloudHealth.ai ? "ON" : "OFF"}</strong> · KV Sync: <strong>${cloudHealth.kv ? "ON" : "Opcional"}</strong>.`;
+      box.innerHTML = `<strong>✅ App en línea sincronizada (Cloudflare Workers)</strong> · Puedes leer chats, copiar respuestas y marcar <strong>Resuelto</strong> desde cualquier dispositivo sin escanear WhatsApp aquí.`;
     } else if (aiConfig.apiKey) {
       box.className = "status-box ok";
-      box.innerHTML = `<strong>✅ API Key guardada (${getEffectiveEngineLabel()})</strong> · Se autoguarda al editar. Usa <strong>Probar IA Real</strong> para validar conexión.`;
+      box.innerHTML = `<strong>✅ API Key opcional guardada (${getEffectiveEngineLabel()})</strong> · Se autoguarda al editar.`;
     } else {
       box.className = "status-box";
-      box.innerHTML = `<strong>⚠️ Aún sin IA real conectada.</strong> Pega una API Key gratuita de <strong>Google Gemini</strong> o <strong>Groq</strong>, o pega la URL de tu <strong>Cloudflare Worker</strong>.`;
+      box.innerHTML = `<strong>📋 Modo Consulta y Copiar (Sin API Key)</strong> · Puedes revisar tus chats, copiar respuestas y marcar <strong>Resuelto</strong> en cualquier momento. Al abrir el puente en tu PC Windows 11, el escaneo y generación automática se reanudan solos.`;
     }
 
     const syncBox = $("cloudSyncStatusBox");

@@ -31,15 +31,6 @@ def load_dotenv_file(env_path: Path):
 
 load_dotenv_file(BASE_DIR / ".env")
 
-# Lectura opcional (solo lectura) de GEMINI_API_KEY desde tu proyecto auto_responder_finca_raiz si existe en Windows
-_SHARED_ENV_CANDIDATES = [
-    os.getenv("MARUZ_SHARED_ENV_PATH", "").strip(),
-    r"C:\Users\proye\.gemini\antigravity\scratch\auto_responder_finca_raiz\.env",
-]
-for _shared_env in _SHARED_ENV_CANDIDATES:
-    if _shared_env:
-        load_dotenv_file(Path(_shared_env))
-
 # Puertos exclusivos (sin colisión con el bot Meta en 9333 / 59333 / 59334)
 BRIDGE_HOST = os.getenv("MARUZ_BRIDGE_HOST", "127.0.0.1")
 BRIDGE_PORT = int(os.getenv("MARUZ_BRIDGE_PORT", "8765"))
@@ -55,14 +46,16 @@ WHATSAPP_WEB_URL = "https://web.whatsapp.com"
 # Clave de sala de sincronización por defecto
 DEFAULT_SYNC_ROOM = os.getenv("MARUZ_SYNC_ROOM", "maruz-jeancarlos-principal")
 
-# Opcional: URL de tu Worker Cloudflare para sincronización en línea PC <-> celular/otros dispositivos
+# Opcional: URL de tu Worker Cloudflare para mantener el app en línea 24/7 entre PC y otros dispositivos
 CLOUDFLARE_WORKER_URL = os.getenv("CLOUDFLARE_WORKER_URL", "").strip().rstrip("/")
-CLOUD_SYNC_PULL_SEC = float(os.getenv("MARUZ_CLOUD_PULL_SEC", "15.0"))
+CLOUD_SYNC_PULL_SEC = float(os.getenv("MARUZ_CLOUD_PULL_SEC", "12.0"))
 
-# IA y Transcripción de Audio local/nube (nunca sobrescribe .env)
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+# Modo SIN API KEY (anclado a Antigravity local + motor comercial nativo Maruz)
+USE_ANTIGRAVITY_LOCAL = os.getenv("MARUZ_USE_ANTIGRAVITY_LOCAL", "1").strip() != "0"
+USE_EXTERNAL_API_KEY = os.getenv("MARUZ_USE_API_KEY", "0").strip() == "1"
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip() if USE_EXTERNAL_API_KEY else ""
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip() if USE_EXTERNAL_API_KEY else ""
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip() if USE_EXTERNAL_API_KEY else ""
 WHISPER_MODEL = os.getenv("MARUZ_WHISPER_MODEL", "base").strip() or "base"
 AUTO_GENERATE_NEXT_STEP = os.getenv("MARUZ_AUTO_SUGGEST", "1").strip() != "0"
 

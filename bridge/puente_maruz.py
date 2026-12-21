@@ -90,12 +90,17 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
 
         if path == "/api/health":
+            import antigravity_local
             st = _WORKER.get_status()
+            ag_ready = antigravity_local.is_antigravity_local_available()
             self._send_json(
                 {
                     "ok": True,
                     "platform": "local-bridge",
-                    "ai": bool(config.GEMINI_API_KEY),
+                    "ai": True,
+                    "requiresApiKey": False,
+                    "antigravityLocal": ag_ready,
+                    "engineLabel": "Antigravity PC" if ag_ready else "Motor Local PC",
                     "bridgeAi": True,
                     "kv": True,
                     "bridge": True,
@@ -115,7 +120,11 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/bridge/status":
-            self._send_json(_WORKER.get_status())
+            import antigravity_local
+            st = _WORKER.get_status()
+            st["antigravityLocal"] = antigravity_local.is_antigravity_local_available()
+            st["requiresApiKey"] = False
+            self._send_json(st)
             return
 
         if path == "/api/bridge/qr":
@@ -153,87 +162,67 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/api/ai":
-            if not config.GEMINI_API_KEY:
-                self._send_json({"ok": False, "error": "No hay GEMINI_API_KEY configurada en .env del puente PC."}, 503)
-                return
             try:
-                import urllib.request
+                import antigravity_local
                 body = self._read_json_body()
+                ag_ready = antigravity_local.is_antigravity_local_available()
+
                 if body.get("ping"):
-                    ping_payload = {
-                        "contents": [{"role": "user", "parts": [{"text": "Responde únicamente: OK"}]}],
-                        "generationConfig": {"temperature": 0.1},
-                    }
-                    last_err = ""
-                    for model in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-lite-latest"):
-                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={config.GEMINI_API_KEY}"
-                        req = urllib.request.Request(
-                            url,
-                            data=json.dumps(ping_payload).encode("utf-8"),
-                            headers={"Content-Type": "application/json"},
-                            method="POST",
-                        )
-                        try:
-                            with urllib.request.urlopen(req, timeout=20) as resp:
-                                if resp.status == 200:
-                                    self._send_json({"ok": True, "model": f"Gemini PC ({model})", "pong": "OK"})
-                                    return
-                        except Exception as exc:
-                            last_err = str(exc)
-                    self._send_json({"ok": False, "error": last_err or "No respondió Gemini desde el puente PC."}, 502)
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "model": "Antigravity Local PC (Sin API Key)" if ag_ready else "Motor Local Maruz PC (Sin API Key)",
+                            "pong": "OK",
+                        }
+                    )
                     return
 
-                system_prompt = str(body.get("systemPrompt") or "")[:28000]
+                system_prompt = str(body.get("systemPrompt") or "")[:24000]
                 turns = body.get("turns") if isinstance(body.get("turns"), list) else []
-                images = body.get("images") if isinstance(body.get("images"), list) else []
 
-                contents = []
-                for idx, t in enumerate(turns[-36:]):
-                    parts: Any = [{"text": str(t.get("content") or "")[:6000]}]
-                    if idx == len(turns[-36:]) - 1 and images:
-                        for img_url in images[-4:]:
-                            m = re.match(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", str(img_url or ""))
-                            if m:
-                                parts.append({"inlineData": {"mimeType": m.group(1), "data": m.group(2)}})
-                    contents.append({"role": "model" if t.get("role") == "assistant" else "user", "parts": parts})
-
-                gem_payload = {
-                    "systemInstruction": {"parts": [{"text": system_prompt}]},
-                    "contents": contents,
-                    "generationConfig": {"temperature": 0.65, "responseMimeType": "application/json"},
-                }
-                last_err = ""
-                for model in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-lite-latest"):
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={config.GEMINI_API_KEY}"
-                    req = urllib.request.Request(
-                        url,
-                        data=json.dumps(gem_payload).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
+                # 1) Prioridad 1: Antigravity Local en este PC (sin API Key)
+                if ag_ready:
+                    turns_txt = "\n".join(
+                        f"{'ASESOR' if t.get('role') == 'assistant' else 'CLIENTE'}: {str(t.get('content') or '')[:1500]}"
+                        for t in turns[-18:]
                     )
-                    try:
-                        with urllib.request.urlopen(req, timeout=35) as resp:
-                            data = json.loads(resp.read().decode("utf-8"))
-                            raw_text = (
-                                data.get("candidates", [{}])[0]
-                                .get("content", {})
-                                .get("parts", [{}])[0]
-                                .get("text", "")
-                            )
-                            parsed_json = auto_suggester._extract_json_block(raw_text)
-                            if parsed_json:
-                                self._send_json(
-                                    {
-                                        "ok": True,
-                                        "model": f"Gemini PC ({model})",
-                                        "visionUsed": bool(images),
-                                        "parsed": parsed_json,
-                                    }
-                                )
-                                return
-                    except Exception as exc:
-                        last_err = str(exc)
-                self._send_json({"ok": False, "error": last_err or "Gemini PC no devolvió JSON válido."}, 502)
+                    full_prompt = f"{system_prompt}\n\nCONVERSACIÓN:\n{turns_txt}\n\nDevuelve SOLO el JSON válido solicitado."
+                    ag_res = antigravity_local.generate_with_antigravity(full_prompt)
+                    if ag_res and ag_res.get("option1"):
+                        self._send_json(
+                            {
+                                "ok": True,
+                                "model": ag_res.get("_engineUsed") or "Antigravity Local PC",
+                                "visionUsed": False,
+                                "parsed": ag_res,
+                            }
+                        )
+                        return
+
+                # 2) Respaldo inmediato 100% local (sin API Key) usando las reglas y precios oficiales Maruz
+                last_user = ""
+                for t in reversed(turns):
+                    if t.get("role") != "assistant":
+                        last_user = str(t.get("content") or "")
+                        break
+                pseudo_client = {
+                    "phone": "cliente",
+                    "name": "",
+                    "projectId": "shalom",
+                    "stage": "contacto",
+                    "messages": [{"role": "client", "text": last_user}],
+                }
+                proj = auto_suggester.detect_project(last_user, "shalom")
+                sched = auto_suggester._get_yopal_schedule()
+                native = auto_suggester._generate_native_suggestion(pseudo_client, proj, sched)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "model": "Puente Local PC (Sin API Key)",
+                        "visionUsed": False,
+                        "parsed": native,
+                    }
+                )
             except Exception as err:
                 self._send_json({"ok": False, "error": str(err)}, 500)
             return

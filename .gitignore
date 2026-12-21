@@ -9,5 +9,6 @@ bridge/*.db
 bridge/*.db-journal
 bridge/asistente_chrome_profile/
 bridge/audio_cache/
+bridge/*.log
 bridge/__pycache__/
 

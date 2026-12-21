@@ -670,8 +670,38 @@ class WhatsAppBridgeWorker:
         except Exception as err:
             self._set_state("error", f"Error en puente Chrome: {err}")
 
+    def _classify_row_priority(self, row: Dict[str, Any], stage_map: Dict[str, Dict[str, str]]) -> Tuple[int, str]:
+        """
+        Clasifica cada chat visible en #pane-side según tu orden de prioridad:
+        0 = Chat NUEVO (aún no existe en el app)
+        1 = Chat marcado como 'resuelto' en el app (entramos a revisar si el cliente respondió)
+        2 = Chat existente con vista previa nueva
+        3 = Chat existente ya visto sin cambios
+        """
+        title = row.get("title", "")
+        preview = row.get("preview", "")
+        phone_id = database.normalize_phone_id(title)
+        by_id = stage_map.get("byId", {})
+        by_name = stage_map.get("byName", {})
+
+        stage = None
+        if len(phone_id) >= 7 and phone_id in by_id:
+            stage = by_id[phone_id]
+        elif title.strip().lower() in by_name:
+            stage = by_name[title.strip().lower()]
+
+        if stage is None:
+            return 0, "new"
+        if stage == "resuelto":
+            return 1, "resuelto"
+
+        row_sig = f"{title}|{preview}|{'U' if row.get('hasUnread') else 'R'}"
+        if self._last_seen_row_sig.get(title) != row_sig:
+            return 2, "updated"
+        return 3, "unchanged"
+
     def _scan_once(self, page) -> None:
-        # 0) Si hay nube configurada, primero jalar novedades (ej. chats marcados 'Resuelto' en celular)
+        # 0) Si hay nube configurada, primero jalar novedades (trae todos los 'Resuelto' marcados en otros dispositivos)
         if config.CLOUDFLARE_WORKER_URL:
             self.sync_cloud_bidirectional(push_after=False)
 
@@ -681,23 +711,26 @@ class WhatsAppBridgeWorker:
             return
 
         rows = self._read_visible_chat_rows(page)
-        changed = False
+        stage_map = database.get_client_stage_map(self.room_key)
 
-        # Priorizar los ÚLTIMOS chats arriba en WhatsApp Web (orden top-to-bottom)
-        for row in rows[: config.MAX_CHATS_PER_CYCLE]:
+        # Ordenar priorizando: (0) chats NUEVOS, (1) chats en 'resuelto', (2) chats con novedad; conservando recencia
+        candidates: List[Tuple[int, int, str, Dict[str, Any]]] = []
+        for idx, row in enumerate(rows):
+            if row.get("isGroup") or not row.get("title"):
+                continue
+            prio, reason = self._classify_row_priority(row, stage_map)
+            if prio == 3:
+                continue
+            candidates.append((prio, idx, reason, row))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+
+        for prio, _idx, reason, row in candidates[: config.MAX_CHATS_PER_CYCLE]:
             if self._stop_event.is_set() or self._has_incoming_call(page):
                 break
-            if row.get("isGroup"):
-                continue
 
             title = row.get("title", "")
             preview = row.get("preview", "")
-            if not title:
-                continue
-
             row_sig = f"{title}|{preview}|{'U' if row.get('hasUnread') else 'R'}"
-            if self._last_seen_row_sig.get(title) == row_sig:
-                continue
 
             # REGLA 1: CHAT SIN LEER -> JAMÁS ABRIRLO (solo registrar vista previa sin hacer clic)
             if row.get("hasUnread"):
@@ -723,10 +756,12 @@ class WhatsAppBridgeWorker:
                             self.messages_synced += 1
                             if res.get("autoSuggested"):
                                 self.auto_suggestions_generated += 1
-                        changed = True
+                        # Actualizar app en línea inmediatamente chat por chat
+                        if config.CLOUDFLARE_WORKER_URL:
+                            self.sync_cloud_bidirectional(push_after=True)
                 continue
 
-            # REGLA 2: CHAT YA LEÍDO -> abrir de forma segura, escanear conversación completa + audios y generar próximo paso
+            # REGLA 2: CHAT YA LEÍDO (nuevo, resuelto o actualizado) -> abrir, escanear completo + audios, generar opciones y pasar al siguiente
             if not self._safe_open_read_chat(page, title):
                 continue
 
@@ -740,6 +775,11 @@ class WhatsAppBridgeWorker:
                 if len(database.normalize_phone_id(identifier)) < 7 and conv.get("headerSub"):
                     if len(database.normalize_phone_id(conv["headerSub"])) >= 7:
                         identifier = conv["headerSub"]
+
+                # Si el chat estaba 'resuelto' y el último mensaje sigue siendo nuestro (outbound), no lo reabrimos
+                if reason == "resuelto" and last.get("direction") == "outbound":
+                    time.sleep(max(0.8, config.CHAT_INSPECT_PAUSE_SEC * 0.6))
+                    continue
 
                 res = database.correlate_whatsapp_message(
                     room_key=self.room_key,
@@ -757,15 +797,14 @@ class WhatsAppBridgeWorker:
                         self.messages_synced += 1
                         if res.get("autoSuggested"):
                             self.auto_suggestions_generated += 1
-                    changed = True
+                    # Publicar al instante chat por chat para otros dispositivos
+                    if config.CLOUDFLARE_WORKER_URL:
+                        self.sync_cloud_bidirectional(push_after=True)
 
             time.sleep(max(1.0, config.CHAT_INSPECT_PAUSE_SEC))
 
         with self._lock:
             self.last_scan_at = _utc_now()
-
-        if changed and config.CLOUDFLARE_WORKER_URL:
-            self.sync_cloud_bidirectional(push_after=True)
 
     def _wait_interruptible(self, seconds: float) -> None:
         self._scan_now_event.clear()

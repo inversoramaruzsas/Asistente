@@ -352,17 +352,76 @@ def _generate_native_suggestion(client: Dict[str, Any], proj: Dict[str, Any], sc
     }
 
 
+def _build_antigravity_prompt(client: Dict[str, Any], proj: Dict[str, Any], schedule: Dict[str, str]) -> str:
+    transcript = _build_conversation_transcript(client)
+    return (
+        "Actúa como el asistente comercial de Inversora Maruz S.A.S. en Yopal, Casanare (Cra 17 con Cll 19 esquina, Barrio La Esperanza). "
+        "Hablas en primera persona como el asesor Jean Carlos, SIEMPRE de 'usted' (nunca tutear), formal, resolutorio y profesional. "
+        "NUNCA digas que eres una guía. Entrega mensajes listos para copiar y pegar en WhatsApp (RESPONDE -> MOTIVA -> CIERRA con los 14 cierres efectivos, doble alternativa, urgencia y miopía de valor). "
+        "Precios vigentes Shalom (90 m², La Pedrera, 6 km de Yopal): Contado $12.000.000 menos bono $2.000.000 = $10.000.000; "
+        "Crédito entrega inmediata: inicial $2.000.000 + saldo $18.000.000 en 36 cuotas de $500.000; "
+        "Opción básica: $30.000.000 en 100 cuotas de $300.000 (firma contrato con la 1.ª cuota y entrega al acumular $3.500.000). "
+        "Horarios oficiales citas: 8:00 a.m., 10:00 a.m., 2:00 p.m., 4:00 p.m. Priorizar visita inmediata con vehículo de la empresa (conductor + equipo técnico 100% asumido por la empresa sin costo) o vehículo propio, pidiendo puntualidad y aviso previo para ceder la oportunidad a otra familia. "
+        "Si un párrafo supera 20 palabras, inicia esa línea con '> '. "
+        "Respeta lo ya enviado (mensajes marcados [RESUELTO / YA ENVIADO AL CLIENTE] o ASESOR JEAN CARLOS) para continuar coherentemente sin repetir saludos ni información ya dada.\n\n"
+        f"Cliente ID: {client.get('phone')} · Nombre: {client.get('name') or 'Sin nombre'} · "
+        f"Proyecto: {proj['name']} · Etapa actual: {client.get('stage', 'contacto')}\n"
+        f"Saludo/horarios prioritarios actuales en Yopal: {schedule['greeting']} | {schedule['primaryPair']} (alternativa: {schedule['secondaryPair']}).\n\n"
+        f"HISTORIAL COMPLETO DE LA CONVERSACIÓN:\n{transcript}\n\n"
+        "Responde EXCLUSIVAMENTE en JSON válido (sin texto adicional) con estas claves exactas:\n"
+        '{"aiAnalysis":"...","option1":"...","closingTechnique1":"...","option2":"...","closingTechnique2":"...","reminder":"...","graphicRecommendations":["..."],"grokmeTips":["..."],"tacticalNote":"...","suggestedStage":"contacto|cita_programada|visita_terreno|pronto_cierre"}'
+    )
+
+
+def _call_cloudflare_worker_ai(client: Dict[str, Any], proj: Dict[str, Any], schedule: Dict[str, str]) -> Optional[Dict[str, Any]]:
+    if not config.CLOUDFLARE_WORKER_URL:
+        return None
+    prompt = _build_antigravity_prompt(client, proj, schedule)
+    payload = {
+        "systemPrompt": "Eres el asistente comercial de Inversora Maruz S.A.S. Devuelve solo JSON válido.",
+        "turns": [{"role": "user", "content": prompt}],
+        "images": [],
+    }
+    try:
+        req = urllib.request.Request(
+            f"{config.CLOUDFLARE_WORKER_URL}/api/ai",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=26) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            parsed = data.get("parsed") if isinstance(data, dict) else None
+            if isinstance(parsed, dict) and parsed.get("option1"):
+                parsed["_engineUsed"] = f"Cloudflare Workers AI ({data.get('model') or 'Llama 3.3'})"
+                parsed["_isRealAI"] = True
+                return parsed
+    except Exception:
+        pass
+    return None
+
+
 def generate_next_step(client: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Genera de inmediato el próximo paso comercial para un cliente recién escaneado en SQLite.
+    Genera de inmediato el próximo paso comercial SIN requerir API Key:
+    1. Antigravity Local (sesión activa en este PC Windows 11)
+    2. Cloudflare Workers AI nativa (si hay CLOUDFLARE_WORKER_URL configurada)
+    3. Gemini API opcional (solo si el usuario activó MARUZ_USE_API_KEY=1)
+    4. Motor Comercial Nativo Maruz en Python (inmediato y 100% local)
     """
+    import antigravity_local
+
     msgs = client.get("messages") or []
     combined_text = " ".join(str(m.get("text") or "") for m in msgs[-10:])
     proj = detect_project(combined_text, client.get("projectId") or "shalom")
     client["projectId"] = proj["id"]
     schedule = _get_yopal_schedule()
 
-    res = _call_gemini_suggester(client, proj, schedule)
+    res = antigravity_local.generate_with_antigravity(_build_antigravity_prompt(client, proj, schedule))
+    if not res:
+        res = _call_cloudflare_worker_ai(client, proj, schedule)
+    if not res and config.USE_EXTERNAL_API_KEY:
+        res = _call_gemini_suggester(client, proj, schedule)
     if not res:
         res = _generate_native_suggestion(client, proj, schedule)
 

@@ -198,6 +198,27 @@ def get_recent_whatsapp_events(limit: int = 20) -> List[Dict[str, Any]]:
             conn.close()
 
 
+def get_client_stage_map(room_key: str) -> Dict[str, Dict[str, str]]:
+    """
+    Devuelve índices rápidos {byId, byName} con la etapa actual de cada cliente en SQLite,
+    para que el observador de Chrome priorice chats NUEVOS y chats marcados como 'resuelto'.
+    """
+    state = get_room_state(room_key) or {}
+    by_id: Dict[str, str] = {}
+    by_name: Dict[str, str] = {}
+    for c in state.get("clients") or []:
+        if not isinstance(c, dict) or c.get("isDemo"):
+            continue
+        cid = str(c.get("id") or "").strip()
+        stage = str(c.get("stage") or "contacto")
+        if cid:
+            by_id[cid] = stage
+        cname = str(c.get("name") or "").strip().lower()
+        if cname:
+            by_name[cname] = stage
+    return {"byId": by_id, "byName": by_name}
+
+
 def correlate_whatsapp_message(
     room_key: str,
     raw_phone_or_title: str,
@@ -210,9 +231,10 @@ def correlate_whatsapp_message(
     auto_suggest: bool = True,
 ) -> Dict[str, Any]:
     """
-    Registra un mensaje o conversación completa observada desde WhatsApp Web en SQLite,
-    soporta audios con reproducción + transcripción, respeta la etapa 'resuelto' y genera
-    DE INMEDIATO el próximo paso sugerido dentro del app.
+    Registra un mensaje o conversación completa observada desde WhatsApp Web en SQLite:
+    - Si el ID ya existe, solo retroalimenta su memoria (nunca duplica el cliente ni mensajes).
+    - Si estaba en 'resuelto' y llega una respuesta nueva del cliente, quita la etiqueta 'resuelto'
+      para que el usuario vea la novedad y genera DE INMEDIATO nuevas opciones de respuesta.
     """
     clean_text = (message_text or "").strip()
     if not clean_text and audio_meta:
@@ -263,8 +285,10 @@ def correlate_whatsapp_message(
 
         clients = state.get("clients", [])
         client = next((c for c in clients if c.get("id") == phone_id), None)
+        is_new_client = False
 
         if not client:
+            is_new_client = True
             client = {
                 "id": phone_id,
                 "phone": phone_id,
@@ -348,12 +372,23 @@ def correlate_whatsapp_message(
             existing_msgs.append(main_entry)
 
         auto_suggested = False
+        reopened_from_resolved = False
+
         if direction == "inbound":
-            # Si estaba en 'resuelto' y el cliente volvió a escribir, reactivamos para atender el nuevo mensaje
+            # Si estaba marcado como 'resuelto' y el cliente volvió a responder -> QUITAR etiqueta 'resuelto' para avisar novedad
             if client.get("stage") == "resuelto":
                 client["stage"] = "contacto"
+                reopened_from_resolved = True
+                existing_msgs.append(
+                    {
+                        "id": f"sys_reopen_{int(datetime.now().timestamp() * 1000)}",
+                        "role": "system_notice",
+                        "text": "🔔 Novedad detectada tras Resuelto: el cliente respondió — etiqueta Resuelto retirada para tu revisión.",
+                        "createdAt": now_iso,
+                    }
+                )
 
-            # Generar de inmediato el próximo paso dentro del app (si está habilitado)
+            # Generar de inmediato opciones de respuesta usando IA local (sin API Key)
             if auto_suggest and config.AUTO_GENERATE_NEXT_STEP:
                 try:
                     import auto_suggester
@@ -370,6 +405,7 @@ def correlate_whatsapp_message(
                 "contactName": contact_name or client.get("name") or phone_id,
                 "unreadProtected": bool(unread_protected),
                 "suggestionReady": auto_suggested,
+                "reopenedFromResolved": reopened_from_resolved,
                 "hasAudio": bool(audio_meta),
             }
             client["alertSnoozedUntil"] = None
@@ -381,6 +417,8 @@ def correlate_whatsapp_message(
 
         return {
             "inserted": True,
+            "isNewClient": is_new_client,
+            "reopenedFromResolved": reopened_from_resolved,
             "phoneId": phone_id,
             "updatedAt": now_iso,
             "autoSuggested": auto_suggested,

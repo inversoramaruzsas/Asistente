@@ -182,13 +182,17 @@ window.MARUZ_ENGINE = (() => {
   function resolveProvider(aiConfig, cloudflareAvailable) {
     const provider = aiConfig?.provider || "auto";
     const hasCustomCf = Boolean(getWorkerApiBase(aiConfig));
-    const cfReady = Boolean(cloudflareAvailable || hasCustomCf);
+    const serverReady = Boolean(cloudflareAvailable || hasCustomCf);
 
     if (provider === "auto") {
       if (aiConfig?.apiKey && aiConfig?.keyProvider) return aiConfig.keyProvider;
       if (aiConfig?.apiKey) return "gemini";
-      if (cfReady) return "cloudflare";
+      if (serverReady) return "cloudflare";
       return "native";
+    }
+    // Si el usuario eligió Gemini/OpenAI/Groq sin pegar clave en el navegador pero el Puente PC o Cloudflare ya tiene IA activa, úsala sin exigir clave
+    if (["gemini", "openai", "groq", "openrouter", "custom"].includes(provider) && !aiConfig?.apiKey && serverReady) {
+      return "cloudflare";
     }
     return provider;
   }
@@ -498,7 +502,7 @@ DEVUELVE ÚNICAMENTE JSON VÁLIDO CON ESTAS CLAVES EXACTAS:
   /**
    * Prueba real de conexión contra el proveedor de IA seleccionado.
    */
-  async function testConnection(aiConfig, cloudflareAvailable) {
+  async function testConnection(aiConfig, cloudflareAvailable, serverApiBase = "") {
     const t0 = performance.now();
     const eff = resolveProvider(aiConfig, cloudflareAvailable);
 
@@ -527,7 +531,7 @@ DEVUELVE ÚNICAMENTE JSON VÁLIDO CON ESTAS CLAVES EXACTAS:
       }
 
       if (eff === "cloudflare") {
-        const base = getWorkerApiBase(aiConfig);
+        const base = serverApiBase || getWorkerApiBase(aiConfig);
         const r = await fetch(`${base}/api/ai`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -536,7 +540,7 @@ DEVUELVE ÚNICAMENTE JSON VÁLIDO CON ESTAS CLAVES EXACTAS:
         if (!r.ok) throw new Error(`HTTP ${r.status}: ${(await r.text()).slice(0, 160)}`);
         const d = await r.json();
         const ms = Math.round(performance.now() - t0);
-        return { ok: true, model: `Cloudflare Workers AI (${d.model || "Llama 3.3"})`, latencyMs: ms };
+        return { ok: true, model: d.model || "IA Servidor", latencyMs: ms };
       }
 
       // OpenAI / Groq / OpenRouter / Custom
@@ -901,7 +905,8 @@ Si no le es posible *${schedule.primaryPair}*, puedo organizarle un espacio *${s
     mode = "client",
     imageDataUrl = null,
     allClients = [],
-    cloudflareAvailable = false
+    cloudflareAvailable = false,
+    serverApiBase = ""
   }) {
     const schedule = getYopalSchedule();
     const learning = buildLearningSummary(allClients);
@@ -980,13 +985,13 @@ Si no le es posible *${schedule.primaryPair}*, puedo organizarle un espacio *${s
         engineLabel = `IA Real · ${effectiveProvider === "custom" ? "Custom" : "OpenRouter"} (${model})`;
       } else if (effectiveProvider === "cloudflare") {
         const cfOut = await callCloudflareWorkerAI({
-          workerBase: getWorkerApiBase(aiConfig),
+          workerBase: serverApiBase || getWorkerApiBase(aiConfig),
           systemPrompt,
           turns,
           images
         });
         parsed = cfOut.parsed;
-        engineLabel = `IA Real · Cloudflare Workers AI${cfOut.visionUsed ? " + Visión" : ""}`;
+        engineLabel = `IA Real · ${cfOut.model || "Servidor IA"}${cfOut.visionUsed ? " + Visión" : ""}`;
       }
 
       return normalizeResult(parsed, project, quoteRuleEnabled, engineLabel, true);

@@ -152,6 +152,92 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
+        if path == "/api/ai":
+            if not config.GEMINI_API_KEY:
+                self._send_json({"ok": False, "error": "No hay GEMINI_API_KEY configurada en .env del puente PC."}, 503)
+                return
+            try:
+                import urllib.request
+                body = self._read_json_body()
+                if body.get("ping"):
+                    ping_payload = {
+                        "contents": [{"role": "user", "parts": [{"text": "Responde únicamente: OK"}]}],
+                        "generationConfig": {"temperature": 0.1},
+                    }
+                    last_err = ""
+                    for model in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-lite-latest"):
+                        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={config.GEMINI_API_KEY}"
+                        req = urllib.request.Request(
+                            url,
+                            data=json.dumps(ping_payload).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        try:
+                            with urllib.request.urlopen(req, timeout=20) as resp:
+                                if resp.status == 200:
+                                    self._send_json({"ok": True, "model": f"Gemini PC ({model})", "pong": "OK"})
+                                    return
+                        except Exception as exc:
+                            last_err = str(exc)
+                    self._send_json({"ok": False, "error": last_err or "No respondió Gemini desde el puente PC."}, 502)
+                    return
+
+                system_prompt = str(body.get("systemPrompt") or "")[:28000]
+                turns = body.get("turns") if isinstance(body.get("turns"), list) else []
+                images = body.get("images") if isinstance(body.get("images"), list) else []
+
+                contents = []
+                for idx, t in enumerate(turns[-36:]):
+                    parts: Any = [{"text": str(t.get("content") or "")[:6000]}]
+                    if idx == len(turns[-36:]) - 1 and images:
+                        for img_url in images[-4:]:
+                            m = re.match(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", str(img_url or ""))
+                            if m:
+                                parts.append({"inlineData": {"mimeType": m.group(1), "data": m.group(2)}})
+                    contents.append({"role": "model" if t.get("role") == "assistant" else "user", "parts": parts})
+
+                gem_payload = {
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
+                    "contents": contents,
+                    "generationConfig": {"temperature": 0.65, "responseMimeType": "application/json"},
+                }
+                last_err = ""
+                for model in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-lite-latest"):
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={config.GEMINI_API_KEY}"
+                    req = urllib.request.Request(
+                        url,
+                        data=json.dumps(gem_payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=35) as resp:
+                            data = json.loads(resp.read().decode("utf-8"))
+                            raw_text = (
+                                data.get("candidates", [{}])[0]
+                                .get("content", {})
+                                .get("parts", [{}])[0]
+                                .get("text", "")
+                            )
+                            parsed_json = auto_suggester._extract_json_block(raw_text)
+                            if parsed_json:
+                                self._send_json(
+                                    {
+                                        "ok": True,
+                                        "model": f"Gemini PC ({model})",
+                                        "visionUsed": bool(images),
+                                        "parsed": parsed_json,
+                                    }
+                                )
+                                return
+                    except Exception as exc:
+                        last_err = str(exc)
+                self._send_json({"ok": False, "error": last_err or "Gemini PC no devolvió JSON válido."}, 502)
+            except Exception as err:
+                self._send_json({"ok": False, "error": str(err)}, 500)
+            return
+
         if path == "/api/bridge/start":
             body = self._read_json_body()
             room = sanitize_room(body.get("room") or config.DEFAULT_SYNC_ROOM)

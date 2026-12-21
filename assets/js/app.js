@@ -278,7 +278,9 @@
     if (!ENGINE.hasRealAiConfigured(aiConfig, cloudHealth.ai)) {
       return "Activar IA";
     }
-    if (eff === "cloudflare") return "IA · Cloudflare";
+    if (eff === "cloudflare") {
+      return cloudHealth.platform === "local-bridge" ? "IA · Gemini PC" : "IA · Cloudflare";
+    }
     if (eff === "gemini") return "IA · Gemini";
     if (eff === "openai") return "IA · OpenAI";
     if (eff === "groq") return "IA · Groq";
@@ -1254,7 +1256,8 @@
         mode,
         imageDataUrl: firstImg,
         allClients: appState.clients,
-        cloudflareAvailable: cloudHealth.ai
+        cloudflareAvailable: cloudHealth.ai,
+        serverApiBase: getSyncApiBase()
       });
 
       const msgId = `msg_${Date.now()}_a`;
@@ -1541,7 +1544,18 @@
     $("aiTestResultBox").style.display = "none";
 
     const box = $("cfHealthBox");
-    if (cloudHealth.ok) {
+    if (cloudHealth.ok && cloudHealth.platform === "local-bridge") {
+      if (cloudHealth.ai) {
+        box.className = "status-box ok";
+        box.innerHTML = `<strong>✅ IA Real en tu Puente Local PC activa (Gemini + Visión desde tu .env)</strong> · No necesitas pegar API Key aquí · SQLite Sync: <strong>ON</strong>.`;
+      } else if (aiConfig.apiKey) {
+        box.className = "status-box ok";
+        box.innerHTML = `<strong>✅ API Key guardada (${getEffectiveEngineLabel()}) + Puente Local PC</strong> · SQLite Sync: <strong>ON</strong>.`;
+      } else {
+        box.className = "status-box";
+        box.innerHTML = `<strong>✅ Puente Local PC conectado (SQLite Sync: ON)</strong> · Pega una API Key de Gemini o configúrala en <code>bridge\\.env</code> para activar IA avanzada.`;
+      }
+    } else if (cloudHealth.ok) {
       box.className = "status-box ok";
       box.innerHTML = `<strong>✅ IA Real en Cloudflare Workers activa</strong> · Llama 3.3 70B + Visión: <strong>${cloudHealth.ai ? "ON" : "OFF"}</strong> · KV Sync: <strong>${cloudHealth.kv ? "ON" : "Opcional"}</strong>.`;
     } else if (aiConfig.apiKey) {
@@ -2583,7 +2597,7 @@
       box.textContent = "⏳ Probando conexión real con el motor de IA...";
       btn.disabled = true;
 
-      const res = await ENGINE.testConnection(testCfg, cloudHealth.ai);
+      const res = await ENGINE.testConnection(testCfg, cloudHealth.ai, getSyncApiBase());
       btn.disabled = false;
       if (res.ok) {
         box.className = "status-box ok";

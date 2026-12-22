@@ -21,5 +21,14 @@ if errorlevel 1 (
     "%PY%" -m pip install -r requirements.txt
 )
 
+set "MARUZ_PARENT_SUPERVISOR=1"
+
+:RUN_BRIDGE
 "%PY%" puente_maruz.py
+if %errorlevel% equ 42 (
+    echo.
+    echo [Puente Maruz] Actualizacion aplicada en caliente. Reiniciando motor sin cerrar Chrome ni WhatsApp...
+    timeout /t 1 /nobreak >nul
+    goto RUN_BRIDGE
+)
 pause

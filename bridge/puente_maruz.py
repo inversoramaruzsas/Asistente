@@ -12,22 +12,29 @@ Servidor Puente Local · Asistente Maruz S.A.S. (http://127.0.0.1:8765)
 import base64
 import json
 import mimetypes
+import os
 import re
 import socket
+import subprocess
 import sys
+import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import audio_transcriber
 import auto_suggester
+import auto_updater
 import config
 import database
 from whatsapp_reader import WhatsAppBridgeWorker
 
 _LOCK_SOCKET = None
+_SERVER: Optional[ThreadingHTTPServer] = None
+_RESTART_REQUESTED = False
 _WORKER = WhatsAppBridgeWorker(room_key=config.DEFAULT_SYNC_ROOM)
+_UPDATER: Optional[auto_updater.AutoUpdater] = None
 
 
 def acquire_single_instance_lock() -> bool:
@@ -143,6 +150,7 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
             import antigravity_local
             st = _WORKER.get_status()
             ag_ready = antigravity_local.is_antigravity_local_available()
+            upd = _UPDATER.get_status() if _UPDATER else {"commit": auto_updater.get_current_commit()}
             self._send_json(
                 {
                     "ok": True,
@@ -162,6 +170,8 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
                     "lanUrl": get_lan_url(),
                     "whatsappStatus": st["status"],
                     "lastScanSummary": st.get("lastScanSummary", ""),
+                    "uiVersion": upd.get("commit", "local"),
+                    "updater": upd,
                     "cdpPort": config.CHROME_CDP_PORT,
                 }
             )
@@ -176,11 +186,14 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
         if path == "/api/bridge/status":
             import antigravity_local
             st = _WORKER.get_status()
+            upd = _UPDATER.get_status() if _UPDATER else {"commit": auto_updater.get_current_commit()}
             st["antigravityLocal"] = antigravity_local.is_antigravity_local_available()
             st["requiresApiKey"] = False
             st["lanIp"] = detect_lan_ip()
             st["lanUrl"] = get_lan_url()
             st["cloudWorkerUrl"] = config.CLOUDFLARE_WORKER_URL
+            st["uiVersion"] = upd.get("commit", "local")
+            st["updater"] = upd
             self._send_json(st)
             return
 
@@ -206,7 +219,7 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
                 payload = self._read_json_body()
                 saved = database.save_room_state(room, payload, merge_existing=True)
                 if config.CLOUDFLARE_WORKER_URL:
-                    _WORKER.sync_cloud_bidirectional(push_after=True)
+                    _WORKER.push_cloud_async(push_after=True)
                 self._send_json({"ok": True, "kvConfigured": True, "storage": "sqlite-local", "updatedAt": saved["updatedAt"]})
             except Exception as err:
                 self._send_json({"ok": False, "error": str(err)}, 400)
@@ -319,6 +332,13 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
                 )
             except Exception as err:
                 self._send_json({"ok": False, "error": str(err)}, 400)
+            return
+
+        if path == "/api/bridge/update":
+            if _UPDATER is None:
+                self._send_json({"ok": False, "error": "AutoUpdater no inicializado"}, 503)
+                return
+            self._send_json(_UPDATER.check_and_apply())
             return
 
         if path == "/api/bridge/transcribe":
@@ -463,39 +483,92 @@ def _auto_launch_chrome_profile() -> None:
     _WORKER.start(room_key=config.DEFAULT_SYNC_ROOM)
 
 
+def _trigger_hot_restart(new_commit: str) -> None:
+    """Reinicia solo el proceso Python del puente (SIN cerrar Chrome ni perder el QR de WhatsApp)."""
+    global _RESTART_REQUESTED
+    _RESTART_REQUESTED = True
+    print(f"\n[Puente Maruz] Aplicando actualización {new_commit} en caliente (Chrome y WhatsApp siguen abiertos)...", flush=True)
+    try:
+        _WORKER.stop()
+    except Exception:
+        pass
+    if _SERVER is not None:
+        try:
+            _SERVER.shutdown()
+        except Exception:
+            pass
+
+
+def _release_lock_socket() -> None:
+    global _LOCK_SOCKET
+    if _LOCK_SOCKET is not None:
+        try:
+            _LOCK_SOCKET.close()
+        except Exception:
+            pass
+        _LOCK_SOCKET = None
+
+
 def main() -> None:
+    global _SERVER, _UPDATER, _RESTART_REQUESTED
     if not acquire_single_instance_lock():
         print(f"[Puente Maruz] Ya existe una instancia activa en http://{config.BRIDGE_HOST}:{config.BRIDGE_PORT}")
         sys.exit(0)
 
     database.init_db()
     config.AUDIO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    server = ThreadingHTTPServer((config.BRIDGE_BIND_HOST, config.BRIDGE_PORT), MaruzBridgeHandler)
+    _SERVER = ThreadingHTTPServer((config.BRIDGE_BIND_HOST, config.BRIDGE_PORT), MaruzBridgeHandler)
+    _UPDATER = auto_updater.AutoUpdater(
+        on_restart_required=_trigger_hot_restart,
+        interval_sec=config.AUTO_UPDATE_INTERVAL_SEC,
+    )
+    if config.AUTO_UPDATE_ENABLED:
+        _UPDATER.start()
+
+    # Empujar al instante lo que ya exista en SQLite hacia Cloud Run + GitHub Pages
+    if config.CLOUDFLARE_WORKER_URL:
+        _WORKER.push_cloud_async(push_after=True)
+
     lan_url = get_lan_url()
     print("=" * 70)
     print("  ASISTENTE MARUZ · TODO EN CHROME DEDICADO (SIN EDGE · SIN API KEY)")
     print(f"  App local PC:   http://{config.BRIDGE_HOST}:{config.BRIDGE_PORT}")
     if lan_url:
         print(f"  Celular Wi-Fi:  {lan_url}  (mismo Wi-Fi, sin escanear QR allá)")
+    print(f"  App en línea:   https://inversoramaruzsas.github.io/Asistente/ (sync 24/7 en vivo)")
+    print(f"  Nube 24/7:      {config.CLOUDFLARE_WORKER_URL}")
     print(f"  Chrome perfil:  {config.CHROME_PROFILE_DIR} (CDP {config.CHROME_CDP_PORT})")
     print(f"  Base SQLite:    {config.DB_PATH}")
     print(f"  Audio/Whisper:  {'faster-whisper LOCAL OK' if audio_transcriber.is_faster_whisper_available() else 'Nativo WhatsApp / Whisper opcional'}")
-    print(f"  Nube 24/7:      {config.CLOUDFLARE_WORKER_URL or 'No conectada aún (solo PC + Wi-Fi local; configura CLOUDFLARE_WORKER_URL para 4G/5G)'}")
+    print(f"  Auto-Update:    {'ACTIVO cada ' + str(int(config.AUTO_UPDATE_INTERVAL_SEC)) + 's (sin cerrar Chrome)' if config.AUTO_UPDATE_ENABLED else 'Desactivado'} · commit {_UPDATER.current_commit}")
     print("  Protecciones:   SOLO LECTURA | NO abre chats sin leer | NO contesta llamadas")
     print("  Atajo Windows:  Ctrl + Shift (izquierdo) + Alt + S (NO inicia con Windows)")
     print("=" * 70)
     sys.stdout.flush()
 
     if config.AUTO_START_CHROME and "--no-browser" not in sys.argv:
-        import threading
         threading.Thread(target=_auto_launch_chrome_profile, name="MaruzAutoChrome", daemon=True).start()
 
     try:
-        server.serve_forever()
+        _SERVER.serve_forever()
     except KeyboardInterrupt:
         print("\n[Puente Maruz] Cerrando ordenadamente...")
+    finally:
+        if _UPDATER:
+            _UPDATER.stop()
         _WORKER.stop()
-        server.shutdown()
+        try:
+            _SERVER.server_close()
+        except Exception:
+            pass
+        _release_lock_socket()
+
+    if _RESTART_REQUESTED:
+        if os.getenv("MARUZ_PARENT_SUPERVISOR") == "1":
+            sys.exit(auto_updater.RESTART_EXIT_CODE)
+        # Si se lanzó directo sin iniciar_puente.bat, relanzar nuevo proceso Python en el mismo entorno
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], cwd=str(config.BASE_DIR))
+        sys.exit(0)
 
 
 if __name__ == "__main__":

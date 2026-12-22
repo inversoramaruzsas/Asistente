@@ -49,9 +49,12 @@ WHATSAPP_WEB_URL = "https://web.whatsapp.com"
 # Clave de sala de sincronización por defecto
 DEFAULT_SYNC_ROOM = os.getenv("MARUZ_SYNC_ROOM", "maruz-jeancarlos-principal")
 
-# Opcional: URL de tu Worker Cloudflare para mantener el app en línea 24/7 entre PC y otros dispositivos
-CLOUDFLARE_WORKER_URL = os.getenv("CLOUDFLARE_WORKER_URL", "").strip().rstrip("/")
-CLOUD_SYNC_PULL_SEC = float(os.getenv("MARUZ_CLOUD_PULL_SEC", "12.0"))
+# Sincronización en tiempo real 24/7 (Google Cloud Run + Firestore Enterprise por defecto; sobreescribible en .env)
+DEFAULT_CLOUD_SYNC_URL = "https://asistente-maruz-sync-930526887208.us-west1.run.app"
+CLOUDFLARE_WORKER_URL = os.getenv("CLOUDFLARE_WORKER_URL", DEFAULT_CLOUD_SYNC_URL).strip().rstrip("/") or DEFAULT_CLOUD_SYNC_URL
+CLOUD_SYNC_PULL_SEC = float(os.getenv("MARUZ_CLOUD_PULL_SEC", "10.0"))
+AUTO_UPDATE_ENABLED = os.getenv("MARUZ_AUTO_UPDATE", "1").strip() != "0"
+AUTO_UPDATE_INTERVAL_SEC = float(os.getenv("MARUZ_AUTO_UPDATE_SEC", "90.0"))
 
 # Modo SIN API KEY (anclado a Antigravity local + motor comercial nativo Maruz)
 USE_ANTIGRAVITY_LOCAL = os.getenv("MARUZ_USE_ANTIGRAVITY_LOCAL", "1").strip() != "0"

@@ -6,6 +6,7 @@
 
 window.MARUZ_SYNC = (() => {
   const DEFAULT_ROOM_KEY = "maruz-jeancarlos-principal";
+  const DEFAULT_CLOUD_SYNC_URL = "https://asistente-maruz-sync-930526887208.us-west1.run.app";
 
   function toBase64Url(bytes) {
     let bin = "";
@@ -267,9 +268,11 @@ window.MARUZ_SYNC = (() => {
     return data;
   }
 
-  async function pullFromCloud({ workerBase, localState, aiConfig }) {
+  async function pullFromCloud({ workerBase, localState, aiConfig, sinceUpdatedAt = "" }) {
     const room = getRoomKey(aiConfig);
-    const resp = await fetch(`${workerBase || ""}/api/sync?room=${encodeURIComponent(room)}`, {
+    const qs = new URLSearchParams({ room });
+    if (sinceUpdatedAt) qs.set("since", sinceUpdatedAt);
+    const resp = await fetch(`${workerBase || ""}/api/sync?${qs.toString()}`, {
       cache: "no-store"
     });
     const json = await resp.json().catch(() => ({}));
@@ -277,8 +280,18 @@ window.MARUZ_SYNC = (() => {
       throw new Error(json.error || `HTTP ${resp.status}`);
     }
 
+    if (json.unchanged) {
+      return {
+        mergedState: localState,
+        restoredAi: null,
+        hadRemote: true,
+        unchanged: true,
+        remoteUpdatedAt: json.updatedAt || sinceUpdatedAt
+      };
+    }
+
     if (!json.data) {
-      return { mergedState: localState, restoredAi: null, hadRemote: false };
+      return { mergedState: localState, restoredAi: null, hadRemote: false, unchanged: false, remoteUpdatedAt: "" };
     }
 
     const mergedState = mergeStates(localState, json.data);
@@ -296,11 +309,38 @@ window.MARUZ_SYNC = (() => {
       }
     }
 
-    return { mergedState, restoredAi, hadRemote: true };
+    return {
+      mergedState,
+      restoredAi,
+      hadRemote: true,
+      unchanged: false,
+      remoteUpdatedAt: json.data.updatedAt || ""
+    };
+  }
+
+  function openRealtimeStream({ workerBase, aiConfig, onUpdate }) {
+    if (typeof EventSource === "undefined" || !workerBase) return null;
+    const room = getRoomKey(aiConfig);
+    const url = `${workerBase.replace(/\/+$/, "")}/api/sync/events?room=${encodeURIComponent(room)}`;
+    try {
+      const es = new EventSource(url);
+      es.addEventListener("sync", (ev) => {
+        try {
+          const payload = JSON.parse(ev.data || "{}");
+          if (typeof onUpdate === "function") onUpdate(payload);
+        } catch {
+          if (typeof onUpdate === "function") onUpdate({});
+        }
+      });
+      return es;
+    } catch {
+      return null;
+    }
   }
 
   return {
     DEFAULT_ROOM_KEY,
+    DEFAULT_CLOUD_SYNC_URL,
     getRoomKey,
     encryptSecretPayload,
     decryptSecretPayload,
@@ -308,6 +348,7 @@ window.MARUZ_SYNC = (() => {
     buildMagicSetupUrl,
     consumeMagicSetupFromUrl,
     pushToCloud,
-    pullFromCloud
+    pullFromCloud,
+    openRealtimeStream
   };
 })();

@@ -114,11 +114,37 @@
     return DATA.STAGES.find((s) => s.id === stageId) || DATA.STAGES[0];
   }
 
+  let realtimeSource = null;
+  let lastRemoteUpdatedAt = "";
+  let knownLocalUiVersion = "";
+
   function getSyncApiBase() {
-    if (cloudHealth.platform === "local-bridge") {
+    if (cloudHealth.ok && cloudHealth.baseUrl !== undefined) {
       return cloudHealth.baseUrl || "";
     }
-    return ENGINE.getWorkerApiBase(aiConfig);
+    return ENGINE.getWorkerApiBase(aiConfig) || SYNC.DEFAULT_CLOUD_SYNC_URL;
+  }
+
+  function closeRealtimeStream() {
+    if (realtimeSource) {
+      try {
+        realtimeSource.close();
+      } catch {}
+      realtimeSource = null;
+    }
+  }
+
+  function connectRealtimeStream() {
+    closeRealtimeStream();
+    if (!cloudHealth.ok || !cloudHealth.realtimeSse || !cloudHealth.baseUrl) return;
+    realtimeSource = SYNC.openRealtimeStream({
+      workerBase: cloudHealth.baseUrl,
+      aiConfig,
+      onUpdate: () => {
+        // Actualización inmediata (<1s) al recibir novedad desde el PC o celular
+        autoPullCloud(true, true);
+      }
+    });
   }
 
   function updateSyncIndicator(stateOverride = null) {
@@ -134,7 +160,11 @@
     }
 
     if (cloudHealth.kv) {
-      txt.textContent = cloudHealth.platform === "local-bridge" ? "☁️ Sync PC" : "☁️ Nube";
+      if (cloudHealth.platform === "local-bridge") {
+        txt.textContent = cloudHealth.cloudMirrorConfigured ? "☁️ PC + Nube" : "☁️ Sync PC";
+      } else {
+        txt.textContent = "☁️ Nube 24/7";
+      }
       btn.classList.add("is-live");
       btn.classList.remove("is-warn");
     } else {
@@ -152,11 +182,12 @@
       if (isSyncingNow) return;
       isSyncingNow = true;
       try {
-        await SYNC.pushToCloud({
+        const res = await SYNC.pushToCloud({
           workerBase: getSyncApiBase(),
           state: appState,
           aiConfig
         });
+        if (res?.updatedAt) lastRemoteUpdatedAt = res.updatedAt;
         lastCloudSyncAt = new Date().toISOString();
       } catch {
         // Silencioso en segundo plano; sigue seguro en IndexedDB local
@@ -164,19 +195,24 @@
         isSyncingNow = false;
         updateSyncIndicator();
       }
-    }, 1100);
+    }, 650);
   }
 
-  async function autoPullCloud(silent = true) {
+  async function autoPullCloud(silent = true, forceFull = false) {
     if (!cloudHealth.kv || !appState || isSyncingNow) return;
     isSyncingNow = true;
     try {
-      const { mergedState, restoredAi, hadRemote } = await SYNC.pullFromCloud({
+      const { mergedState, restoredAi, hadRemote, unchanged, remoteUpdatedAt } = await SYNC.pullFromCloud({
         workerBase: getSyncApiBase(),
         localState: appState,
-        aiConfig
+        aiConfig,
+        sinceUpdatedAt: forceFull ? "" : lastRemoteUpdatedAt
       });
-      if (hadRemote) {
+      if (remoteUpdatedAt) lastRemoteUpdatedAt = remoteUpdatedAt;
+
+      if (unchanged) {
+        lastCloudSyncAt = new Date().toISOString();
+      } else if (hadRemote) {
         appState = STORAGE.migrateState(mergedState);
         STORAGE.saveState(appState);
         if (restoredAi) {
@@ -188,11 +224,12 @@
         if (openChatClientId) renderChatView();
         if (!silent) showToast("☁️ Datos y configuración sincronizados.");
       } else {
-        await SYNC.pushToCloud({
+        const pushed = await SYNC.pushToCloud({
           workerBase: getSyncApiBase(),
           state: appState,
           aiConfig
         });
+        if (pushed?.updatedAt) lastRemoteUpdatedAt = pushed.updatedAt;
         lastCloudSyncAt = new Date().toISOString();
       }
     } catch (err) {
@@ -203,19 +240,35 @@
     }
   }
 
+  async function checkHotUiReload() {
+    if (cloudHealth.platform !== "local-bridge") return;
+    const base = cloudHealth.baseUrl || "";
+    const h = await fetchHealthWithTimeout(`${base}/api/health`, 1800);
+    if (!h || !h.uiVersion) return;
+    if (!knownLocalUiVersion) {
+      knownLocalUiVersion = h.uiVersion;
+      return;
+    }
+    if (h.uiVersion !== knownLocalUiVersion) {
+      knownLocalUiVersion = h.uiVersion;
+      showToast("🔄 Nueva versión aplicada en vivo. Recargando...");
+      setTimeout(() => window.location.reload(), 900);
+    }
+  }
+
   function persist() {
     STORAGE.saveState(appState);
     scheduleAutoCloudPush();
   }
 
-  /* ==================== RELOJ Y CLOUDFLARE / PUENTE LOCAL HEALTH ==================== */
+  /* ==================== RELOJ Y CLOUD RUN / PUENTE LOCAL HEALTH ==================== */
 
   function updateTopbarClock() {
     const sched = ENGINE.getYopalSchedule();
     $("topbarClockSub").textContent = `Yopal · ${sched.timeDisplay} · Urgente: ${sched.urgentSingle}`;
   }
 
-  async function fetchHealthWithTimeout(url, timeoutMs = 2000) {
+  async function fetchHealthWithTimeout(url, timeoutMs = 2500) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
@@ -231,20 +284,27 @@
   }
 
   async function probeCloudflareHealth() {
-    const workerBase = ENGINE.getWorkerApiBase(aiConfig);
+    const customWorker = ENGINE.getWorkerApiBase(aiConfig);
+    const defaultCloud = SYNC.DEFAULT_CLOUD_SYNC_URL || "";
     let found = null;
     let foundBase = "";
 
-    // 1) Probar Worker Cloudflare configurado o mismo origen (si no es github.io ni file:)
-    if (workerBase) {
-      found = await fetchHealthWithTimeout(`${workerBase}/api/health`, 2500);
-      foundBase = workerBase;
-    } else if (!window.location.hostname.endsWith("github.io") && window.location.protocol !== "file:") {
-      found = await fetchHealthWithTimeout(`/api/health`, 1800);
+    // 1) Si se abrió desde el propio Puente Local PC o Wi-Fi (127.0.0.1:8765 / 192.168.x.x:8765), usar mismo origen primero
+    if (!window.location.hostname.endsWith("github.io") && window.location.protocol !== "file:") {
+      found = await fetchHealthWithTimeout(`/api/health`, 2200);
       foundBase = "";
     }
 
-    // 2) Si no hay Worker Cloudflare, probar automáticamente el Puente Local PC (SQLite + Chrome QR)
+    // 2) En GitHub Pages o cualquier celular/navegador externo: conectar automáticamente a la Nube 24/7 (Cloud Run + Firestore o Worker propio)
+    if (!found) {
+      const cloudCandidate = customWorker || defaultCloud;
+      if (cloudCandidate) {
+        found = await fetchHealthWithTimeout(`${cloudCandidate}/api/health`, 4000);
+        if (found) foundBase = cloudCandidate;
+      }
+    }
+
+    // 3) Respaldo: probar Puente Local PC si la nube no respondió (ej. sin internet)
     if (!found && localBridgeUrl) {
       const candidate = localBridgeUrl.replace(/\/+$/, "");
       if (window.location.origin !== candidate) {
@@ -254,12 +314,16 @@
     }
 
     if (found) {
+      if (found.platform === "local-bridge" && found.uiVersion) {
+        knownLocalUiVersion = found.uiVersion;
+      }
       cloudHealth = {
         ok: true,
-        platform: found.platform || "cloudflare-workers",
+        platform: found.platform || "google-cloud-run",
         ai: Boolean(found.ai),
         kv: Boolean(found.kv),
         bridge: Boolean(found.bridge),
+        realtimeSse: Boolean(found.realtimeSse),
         antigravityLocal: Boolean(found.antigravityLocal),
         engineLabel: found.engineLabel || "",
         lanUrl: found.lanUrl || "",
@@ -273,6 +337,7 @@
         ai: false,
         kv: false,
         bridge: false,
+        realtimeSse: false,
         antigravityLocal: false,
         engineLabel: "",
         lanUrl: "",
@@ -284,7 +349,10 @@
     updateAiPill();
     updateSyncIndicator();
     if (cloudHealth.kv) {
-      await autoPullCloud(true);
+      await autoPullCloud(true, true);
+      connectRealtimeStream();
+    } else {
+      closeRealtimeStream();
     }
   }
 
@@ -1564,10 +1632,11 @@
     const box = $("cfHealthBox");
     if (cloudHealth.ok && cloudHealth.platform === "local-bridge") {
       box.className = "status-box ok";
-      box.innerHTML = `<strong>✅ Modo Nativo PC activo (${cloudHealth.antigravityLocal ? "Antigravity Local" : "Motor Comercial Local"} · Sin API Key)</strong> · Escanea WhatsApp QR en este PC, genera respuestas al instante y guarda todo en SQLite.`;
+      box.innerHTML = `<strong>✅ Modo Nativo PC activo (${cloudHealth.antigravityLocal ? "Antigravity Local" : "Motor Comercial Local"} · Sin API Key)</strong> · Escanea WhatsApp QR en este PC, genera respuestas al instante y sincroniza en vivo con la nube 24/7.`;
     } else if (cloudHealth.ok) {
+      const cloudLabel = cloudHealth.platform === "google-cloud-run" ? "Google Cloud Run + Firestore" : "Nube 24/7";
       box.className = "status-box ok";
-      box.innerHTML = `<strong>✅ App en línea sincronizada (Cloudflare Workers)</strong> · Puedes leer chats, copiar respuestas y marcar <strong>Resuelto</strong> desde cualquier dispositivo sin escanear WhatsApp aquí.`;
+      box.innerHTML = `<strong>✅ App en línea sincronizada en vivo (${cloudLabel})</strong> · Recibe al instante lo que escanea tu PC (<code>127.0.0.1:8765</code>), te deja copiar respuestas y marcar <strong>Resuelto</strong> desde cualquier dispositivo.`;
     } else if (aiConfig.apiKey) {
       box.className = "status-box ok";
       box.innerHTML = `<strong>✅ API Key opcional guardada (${getEffectiveEngineLabel()})</strong> · Se autoguarda al editar.`;
@@ -2776,29 +2845,38 @@
       showToast("✅ API Key y configuración cargadas automáticamente en este navegador.");
     }
 
-    // Sincronización automática al volver a la pestaña/app
+    // Sincronización inmediata al volver a la pestaña/app + reconexión SSE en vivo
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         updateTopbarClock();
-        if (cloudHealth.kv) autoPullCloud(true);
+        if (cloudHealth.kv) {
+          autoPullCloud(true, true);
+          connectRealtimeStream();
+        }
+        checkHotUiReload();
       }
     });
 
-    // Polling rápido (5s) para el Puente Local PC / Wi-Fi (novedades de WhatsApp en tiempo casi real)
+    // Polling rápido (4s) para el Puente Local PC / Wi-Fi (novedades de WhatsApp en tiempo casi real)
     setInterval(() => {
       if (cloudHealth.kv && cloudHealth.platform === "local-bridge") {
-        autoPullCloud(true);
+        autoPullCloud(true, true);
       }
-    }, 5000);
+    }, 4000);
 
-    // Reloj Yopal + sincronización remota (Cloudflare KV) cada 35s
+    // Respaldo rápido condicional (?since=) cada 6s para GitHub Pages / Celulares (junto al stream SSE <1s)
+    setInterval(() => {
+      if (cloudHealth.kv && cloudHealth.platform !== "local-bridge" && document.visibilityState === "visible") {
+        autoPullCloud(true, false);
+      }
+    }, 6000);
+
+    // Reloj Yopal + verificación de actualización en caliente de interfaz local cada 25s
     setInterval(() => {
       updateTopbarClock();
       renderAllMainViews();
-      if (cloudHealth.kv && cloudHealth.platform !== "local-bridge") {
-        autoPullCloud(true);
-      }
-    }, 35000);
+      checkHotUiReload();
+    }, 25000);
   }
 
   document.addEventListener("DOMContentLoaded", init);

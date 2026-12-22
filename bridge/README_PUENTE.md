@@ -3,8 +3,9 @@
 Todo opera en **un solo Chrome con perfil dedicado** (`bridge\asistente_chrome_profile`, puerto CDP `9335`) — **nunca abre Edge** ni toca tu Chrome personal ni tu bot de Meta (`9333`):
 
 - **Pestaña 1:** App Asistente Maruz (`http://127.0.0.1:8765`, con sonido activo para escuchar audios).
-- **Otros dispositivos (mismo Wi-Fi):** abre la dirección `Celular Wi-Fi: http://<IP-DE-TU-PC>:8765` que aparece en la consola y en el panel del puente (si Windows Firewall pregunta la primera vez, pulsa *Permitir en redes privadas*).
-- **Nube 24/7 (4G/5G o con el PC apagado):** conecta un servidor de nube (Cloudflare Worker + KV o Google Cloud) y pega su URL en ⚙️ IA y Nube o en `bridge\.env` (`CLOUDFLARE_WORKER_URL=...`).
+- **App en línea 24/7 (cualquier dispositivo / 4G / 5G):** https://inversoramaruzsas.github.io/Asistente/ se sincroniza **en tiempo real (~1 s)** con tu PC vía **Google Cloud Run + Firestore** (`asistente-maruz-sync`) sin configurar nada.
+- **Otros dispositivos (mismo Wi-Fi):** también puedes abrir `Celular Wi-Fi: http://<IP-DE-TU-PC>:8765`.
+- **Auto-actualización en caliente:** revisa cambios nuevos en GitHub cada 90 s y los aplica automáticamente **sin cerrar Chrome ni perder la sesión QR de WhatsApp**.
 - **Pestaña 2:** WhatsApp Web oficial (silenciada automáticamente por JS, solo lectura).
 - **Candados exclusivos:** `59335` (puente) y `59336` (atajo de teclado) — sin conflicto con `auto_responder_finca_raiz` (`59333` / `59334`).
 - **Base de datos SQLite:** `bridge\asistente_maruz.db` + caché de audios en `bridge\audio_cache\`.

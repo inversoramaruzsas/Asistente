@@ -97,6 +97,7 @@ class WhatsAppBridgeWorker:
     def __init__(self, room_key: str = config.DEFAULT_SYNC_ROOM):
         self.room_key = room_key
         self._lock = threading.RLock()
+        self._cloud_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._scan_now_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -109,6 +110,7 @@ class WhatsAppBridgeWorker:
         self.qr_updated_at: Optional[str] = None
         self.last_scan_at: Optional[str] = None
         self.last_cloud_sync_at: Optional[str] = None
+        self.last_cloud_sync_error: str = ""
         self.messages_synced: int = 0
         self.audios_transcribed: int = 0
         self.auto_suggestions_generated: int = 0
@@ -145,6 +147,7 @@ class WhatsAppBridgeWorker:
                 "lastScanSummary": self.last_scan_summary,
                 "lastError": self.last_error,
                 "lastCloudSyncAt": self.last_cloud_sync_at,
+                "lastCloudSyncError": self.last_cloud_sync_error,
                 "messagesSynced": self.messages_synced,
                 "audiosTranscribed": self.audios_transcribed,
                 "autoSuggestionsGenerated": self.auto_suggestions_generated,
@@ -222,42 +225,63 @@ class WhatsAppBridgeWorker:
             elif status != "awaiting_qr":
                 self.qr_data_url = None
 
+    def push_cloud_async(self, push_after: bool = True) -> None:
+        """Dispara sincronización inmediata hacia Cloud Run + Firestore en hilo separado sin bloquear HTTP."""
+        if not config.CLOUDFLARE_WORKER_URL:
+            return
+        threading.Thread(
+            target=self.sync_cloud_bidirectional,
+            kwargs={"push_after": push_after},
+            name="MaruzCloudSync",
+            daemon=True,
+        ).start()
+
     def sync_cloud_bidirectional(self, push_after: bool = True) -> bool:
         """
-        Sincronización en línea PC <-> otros dispositivos vía Cloudflare Worker KV:
+        Sincronización en tiempo real PC <-> https://inversoramaruzsas.github.io/Asistente/
+        vía Google Cloud Run + Firestore Enterprise:
         1. Descarga cambios remotos (ej. chats marcados como 'Resuelto' desde el celular) y los mezcla en SQLite.
-        2. Sube el estado consolidado (nuevos chats escaneados, audios transcritos y sugerencias inmediatas).
+        2. Sube el estado consolidado (nuevos chats escaneados, audios transcritos y sugerencias inmediatas)
+           disparando notificación SSE en vivo a todos los dispositivos conectados.
         """
         if not config.CLOUDFLARE_WORKER_URL:
             return False
         url = f"{config.CLOUDFLARE_WORKER_URL}/api/sync?room={self.room_key}"
-        try:
-            # 1) Pull remoto (trae marcas de 'Resuelto' hechas en el celular u otro navegador)
-            with urllib.request.urlopen(url, timeout=8) as resp:
-                remote_wrap = json.loads(resp.read().decode("utf-8"))
-                remote_data = remote_wrap.get("data") if isinstance(remote_wrap, dict) else None
-                if isinstance(remote_data, dict) and isinstance(remote_data.get("clients"), list):
-                    database.save_room_state(self.room_key, remote_data, merge_existing=True)
+        with self._cloud_lock:
+            try:
+                # 1) Pull remoto (trae marcas de 'Resuelto' hechas en el celular u otro navegador)
+                with urllib.request.urlopen(url, timeout=8) as resp:
+                    remote_wrap = json.loads(resp.read().decode("utf-8"))
+                    remote_data = remote_wrap.get("data") if isinstance(remote_wrap, dict) else None
+                    if isinstance(remote_data, dict) and isinstance(remote_data.get("clients"), list):
+                        database.save_room_state(self.room_key, remote_data, merge_existing=True)
 
-            # 2) Push estado consolidado a la nube
-            if push_after:
-                state = database.get_room_state(self.room_key)
-                if state:
-                    # En la nube, conservar texto + transcripciones + sugerencias (evitar blobs locales gigantes)
-                    req = urllib.request.Request(
-                        url,
-                        data=json.dumps(state, ensure_ascii=False).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="PUT",
-                    )
-                    with urllib.request.urlopen(req, timeout=10):
-                        pass
+                # 2) Push estado consolidado a la nube (activa SSE inmediato en GitHub Pages)
+                pushed_count = 0
+                if push_after:
+                    state = database.get_room_state(self.room_key)
+                    if state and isinstance(state.get("clients"), list):
+                        pushed_count = len(state["clients"])
+                        req = urllib.request.Request(
+                            url,
+                            data=json.dumps(state, ensure_ascii=False).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="PUT",
+                        )
+                        with urllib.request.urlopen(req, timeout=12):
+                            pass
 
-            with self._lock:
-                self.last_cloud_sync_at = _utc_now()
-            return True
-        except Exception:
-            return False
+                with self._lock:
+                    self.last_cloud_sync_at = _utc_now()
+                    self.last_cloud_sync_error = ""
+                if push_after and pushed_count:
+                    self._log(f"☁️ Sincronizado en vivo con la nube ({pushed_count} chats).")
+                return True
+            except Exception as err:
+                with self._lock:
+                    self.last_cloud_sync_error = str(err)[:160]
+                self._log(f"⚠️ Aviso sync nube: {err}")
+                return False
 
     def _has_incoming_call(self, page) -> bool:
         """
@@ -1282,7 +1306,12 @@ class WhatsAppBridgeWorker:
     def _wait_interruptible(self, seconds: float) -> None:
         self._scan_now_event.clear()
         deadline = time.time() + max(0.5, seconds)
+        last_pull = time.time()
+        pull_interval = max(6.0, float(config.CLOUD_SYNC_PULL_SEC))
         while time.time() < deadline and not self._stop_event.is_set():
             if self._scan_now_event.wait(timeout=0.5):
                 self._scan_now_event.clear()
                 break
+            if config.CLOUDFLARE_WORKER_URL and (time.time() - last_pull) >= pull_interval:
+                last_pull = time.time()
+                self.push_cloud_async(push_after=False)

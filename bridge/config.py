@@ -33,6 +33,7 @@ load_dotenv_file(BASE_DIR / ".env")
 
 # Puertos exclusivos (sin colisión con el bot Meta en 9333 / 59333 / 59334)
 BRIDGE_HOST = os.getenv("MARUZ_BRIDGE_HOST", "127.0.0.1")
+BRIDGE_BIND_HOST = os.getenv("MARUZ_BRIDGE_BIND_HOST", "0.0.0.0")
 BRIDGE_PORT = int(os.getenv("MARUZ_BRIDGE_PORT", "8765"))
 CHROME_CDP_PORT = int(os.getenv("MARUZ_CHROME_CDP_PORT", "9335"))
 LOCK_PORT = int(os.getenv("MARUZ_BRIDGE_LOCK_PORT", "59335"))

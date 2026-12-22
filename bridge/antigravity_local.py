@@ -104,12 +104,22 @@ def _extract_json(raw: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def generate_with_antigravity(prompt_text: str, timeout_sec: float = 28.0) -> Optional[Dict[str, Any]]:
+_LAST_FAILURE_TS: float = 0.0
+_FAILURE_COOLDOWN_SEC: float = 300.0
+
+
+def generate_with_antigravity(prompt_text: str, timeout_sec: float = 12.0) -> Optional[Dict[str, Any]]:
     """
     Invoca Antigravity local en el PC (sin API Key externa) y espera respuesta JSON estructurada.
-    Si no está disponible o falla, devuelve None limpiamente para activar el motor local nativo.
+    Si no está disponible o falla, activa un enfriamiento temporal (5 min) y devuelve None
+    limpiamente para que el motor local nativo responda en milisegundos sin frenar el escaneo.
     """
+    global _LAST_FAILURE_TS
     if not config.USE_ANTIGRAVITY_LOCAL:
+        return None
+
+    import time
+    if _LAST_FAILURE_TS and (time.time() - _LAST_FAILURE_TS) < _FAILURE_COOLDOWN_SEC:
         return None
 
     kind, exe_path = discover_antigravity_cli()
@@ -135,14 +145,18 @@ def generate_with_antigravity(prompt_text: str, timeout_sec: float = 28.0) -> Op
         output = (proc.stdout or "").strip()
         parsed = _extract_json(output)
         if parsed and parsed.get("option1"):
+            _LAST_FAILURE_TS = 0.0
             _log(f"OK via {kind} ({Path(exe_path).name})")
             parsed["_engineUsed"] = f"Antigravity Local ({kind})"
             parsed["_isRealAI"] = True
             return parsed
+        _LAST_FAILURE_TS = time.time()
         _log(f"Sin JSON válido desde {kind} (rc={proc.returncode}): {(proc.stderr or output)[:180]}")
     except subprocess.TimeoutExpired:
-        _log(f"Timeout ({timeout_sec}s) llamando a {kind}")
+        _LAST_FAILURE_TS = time.time()
+        _log(f"Timeout ({timeout_sec}s) llamando a {kind} — activando respaldo local por 5 min")
     except Exception as err:
+        _LAST_FAILURE_TS = time.time()
         _log(f"Error ejecutando {kind}: {err}")
 
     return None

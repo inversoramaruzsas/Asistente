@@ -43,6 +43,56 @@ def acquire_single_instance_lock() -> bool:
         return False
 
 
+def detect_lan_ip() -> str:
+    """Detecta la IP local Wi-Fi/LAN del PC para abrir el app desde el celular en la misma red."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    return "127.0.0.1"
+
+
+def get_lan_url() -> str:
+    ip = detect_lan_ip()
+    return f"http://{ip}:{config.BRIDGE_PORT}" if ip and ip != "127.0.0.1" else ""
+
+
+def persist_cloud_url_to_env(worker_url: str) -> None:
+    """Guarda o actualiza CLOUDFLARE_WORKER_URL en bridge/.env sin tocar otras claves existentes."""
+    clean = str(worker_url or "").strip().rstrip("/")
+    config.CLOUDFLARE_WORKER_URL = clean
+    env_path = config.BASE_DIR / ".env"
+    lines = []
+    if env_path.exists():
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    replaced = False
+    out_lines = []
+    for line in lines:
+        if line.strip().startswith("CLOUDFLARE_WORKER_URL="):
+            out_lines.append(f"CLOUDFLARE_WORKER_URL={clean}")
+            replaced = True
+        else:
+            out_lines.append(line)
+    if not replaced:
+        out_lines.append(f"CLOUDFLARE_WORKER_URL={clean}")
+    env_path.write_text("\n".join(out_lines).rstrip() + "\n", encoding="utf-8")
+
+
 def sanitize_room(raw: str) -> str:
     cleaned = "".join(ch for ch in str(raw or "").strip().lower() if ch.isalnum() or ch in ("_", "-"))
     return cleaned[:64] if len(cleaned) >= 6 else config.DEFAULT_SYNC_ROOM
@@ -107,7 +157,11 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
                     "audioTranscribe": True,
                     "whisperAvailable": st["whisperAvailable"],
                     "cloudMirrorConfigured": st["cloudMirrorConfigured"],
+                    "cloudWorkerUrl": config.CLOUDFLARE_WORKER_URL,
+                    "lanIp": detect_lan_ip(),
+                    "lanUrl": get_lan_url(),
                     "whatsappStatus": st["status"],
+                    "lastScanSummary": st.get("lastScanSummary", ""),
                     "cdpPort": config.CHROME_CDP_PORT,
                 }
             )
@@ -124,6 +178,9 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
             st = _WORKER.get_status()
             st["antigravityLocal"] = antigravity_local.is_antigravity_local_available()
             st["requiresApiKey"] = False
+            st["lanIp"] = detect_lan_ip()
+            st["lanUrl"] = get_lan_url()
+            st["cloudWorkerUrl"] = config.CLOUDFLARE_WORKER_URL
             self._send_json(st)
             return
 
@@ -239,6 +296,29 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
 
         if path == "/api/bridge/scan-now":
             self._send_json(_WORKER.trigger_scan_now())
+            return
+
+        if path == "/api/bridge/config":
+            try:
+                body = self._read_json_body()
+                worker_url = str(body.get("cloudWorkerUrl") or body.get("cloudflareWorkerUrl") or "").strip().rstrip("/")
+                room = sanitize_room(body.get("room") or _WORKER.room_key)
+                _WORKER.room_key = room
+                persist_cloud_url_to_env(worker_url)
+                synced = False
+                if worker_url:
+                    synced = _WORKER.sync_cloud_bidirectional(push_after=True)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "cloudWorkerUrl": config.CLOUDFLARE_WORKER_URL,
+                        "cloudMirrorConfigured": bool(config.CLOUDFLARE_WORKER_URL),
+                        "synced": synced,
+                        "roomKey": room,
+                    }
+                )
+            except Exception as err:
+                self._send_json({"ok": False, "error": str(err)}, 400)
             return
 
         if path == "/api/bridge/transcribe":
@@ -390,14 +470,17 @@ def main() -> None:
 
     database.init_db()
     config.AUDIO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    server = ThreadingHTTPServer((config.BRIDGE_HOST, config.BRIDGE_PORT), MaruzBridgeHandler)
+    server = ThreadingHTTPServer((config.BRIDGE_BIND_HOST, config.BRIDGE_PORT), MaruzBridgeHandler)
+    lan_url = get_lan_url()
     print("=" * 70)
     print("  ASISTENTE MARUZ · TODO EN CHROME DEDICADO (SIN EDGE · SIN API KEY)")
-    print(f"  App local:      http://{config.BRIDGE_HOST}:{config.BRIDGE_PORT}")
+    print(f"  App local PC:   http://{config.BRIDGE_HOST}:{config.BRIDGE_PORT}")
+    if lan_url:
+        print(f"  Celular Wi-Fi:  {lan_url}  (mismo Wi-Fi, sin escanear QR allá)")
     print(f"  Chrome perfil:  {config.CHROME_PROFILE_DIR} (CDP {config.CHROME_CDP_PORT})")
     print(f"  Base SQLite:    {config.DB_PATH}")
     print(f"  Audio/Whisper:  {'faster-whisper LOCAL OK' if audio_transcriber.is_faster_whisper_available() else 'Nativo WhatsApp / Whisper opcional'}")
-    print(f"  Nube online:    {config.CLOUDFLARE_WORKER_URL or 'Local PC (configura CLOUDFLARE_WORKER_URL en .env para otro dispositivo)'}")
+    print(f"  Nube 24/7:      {config.CLOUDFLARE_WORKER_URL or 'No conectada aún (solo PC + Wi-Fi local; configura CLOUDFLARE_WORKER_URL para 4G/5G)'}")
     print("  Protecciones:   SOLO LECTURA | NO abre chats sin leer | NO contesta llamadas")
     print("  Atajo Windows:  Ctrl + Shift (izquierdo) + Alt + S (NO inicia con Windows)")
     print("=" * 70)

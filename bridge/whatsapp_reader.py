@@ -119,9 +119,15 @@ class WhatsAppBridgeWorker:
         self.cycle_count: int = 0
         self.cycles_since_rest: int = 0
         self.next_rest_threshold: int = random.randint(config.REST_EVERY_MIN_CYCLES, config.REST_EVERY_MAX_CYCLES)
+        self.last_scan_summary: str = "Esperando primer escaneo..."
+        self.last_error: str = ""
         # Memoria de última firma vista y último timestamp de apertura (cooldown por chat)
         self._last_seen_row_sig: Dict[str, str] = {}
         self._last_opened_at: Dict[str, float] = {}
+
+    def _log(self, msg: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        print(f"[Puente WA {ts}] {msg}", flush=True)
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -136,6 +142,8 @@ class WhatsAppBridgeWorker:
                 "hasQr": bool(self.qr_data_url),
                 "qrUpdatedAt": self.qr_updated_at,
                 "lastScanAt": self.last_scan_at,
+                "lastScanSummary": self.last_scan_summary,
+                "lastError": self.last_error,
                 "lastCloudSyncAt": self.last_cloud_sync_at,
                 "messagesSynced": self.messages_synced,
                 "audiosTranscribed": self.audios_transcribed,
@@ -267,15 +275,35 @@ class WhatsAppBridgeWorker:
             '[aria-label*="Videollamada entrante"]',
             '[aria-label*="Incoming voice call"]',
             '[aria-label*="Incoming video call"]',
-            'button[aria-label*="Contestar"]',
+            'button[aria-label*="Contestar llamada"]',
             'button[aria-label*="Aceptar llamada"]',
-            'button[aria-label*="Accept"]'
+            'button[aria-label*="Accept call"]',
+            'button[aria-label*="Accept voice"]',
+            'button[aria-label*="Accept video"]'
           ];
           for (const sel of selectors) {
             const el = document.querySelector(sel);
             if (el && el.offsetParent !== null) return true;
           }
           return false;
+        }
+        """
+        try:
+            return bool(page.evaluate(script))
+        except Exception:
+            return False
+
+    def _is_pane_side_ready(self, page) -> bool:
+        """
+        Verifica si la lista lateral de WhatsApp Web (#pane-side) está cargada,
+        incluso cuando la pestaña de WhatsApp está en segundo plano.
+        """
+        script = """
+        () => {
+          const pane = document.querySelector('#pane-side');
+          if (!pane) return false;
+          const r = pane.getBoundingClientRect();
+          return r.width > 120 && r.height > 120;
         }
         """
         try:
@@ -313,17 +341,43 @@ class WhatsAppBridgeWorker:
         () => {
           const pane = document.querySelector('#pane-side');
           if (!pane) return [];
-          const rawRows = Array.from(pane.querySelectorAll('[role="listitem"], [role="row"]'));
-          // Ordenar estrictamente de arriba hacia abajo (últimos chats primero)
-          const sorted = rawRows
-            .map((el) => ({ el, top: el.getBoundingClientRect().top }))
-            .filter((item) => item.top >= 0)
-            .sort((a, b) => a.top - b.top)
-            .slice(0, 18);
+          const paneRect = pane.getBoundingClientRect();
+
+          let rawRows = Array.from(pane.querySelectorAll('[role="listitem"], [role="row"]'));
+          if (!rawRows.length) {
+            rawRows = Array.from(pane.querySelectorAll('[data-testid="cell-frame-container"]'));
+          }
+          // Deduplicar elementos anidados conservando la fila contenedora más externa dentro de #pane-side
+          const rowSet = new Set(rawRows);
+          const uniqueRows = rawRows.filter((el) => {
+            let p = el.parentElement;
+            while (p && p !== pane) {
+              if (rowSet.has(p)) return false;
+              p = p.parentElement;
+            }
+            return true;
+          });
+
+          const sorted = uniqueRows
+            .map((el) => ({ el, rect: el.getBoundingClientRect() }))
+            .filter(({ rect }) => rect.height >= 24 && rect.width >= 100 && rect.bottom > paneRect.top - 15 && rect.top < paneRect.bottom + 40)
+            .sort((a, b) => a.rect.top - b.rect.top)
+            .slice(0, 20);
+
+          const timeRe = /^(\d{1,2}:\d{2}(\s?[ap]\.?\s?m\.?)?|ayer|hoy|yesterday|today|lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|\d{1,2}\/\d{1,2}\/\d{2,4})$/i;
 
           return sorted.map(({ el: row }, idx) => {
-            const titleEl = row.querySelector('span[dir="auto"][title], span[title]');
-            const title = titleEl ? (titleEl.getAttribute('title') || titleEl.textContent || '').trim() : '';
+            const titleCandidates = Array.from(
+              row.querySelectorAll('[data-testid="cell-frame-title"] span[title], [data-testid="cell-frame-title"] span[dir="auto"], span[dir="auto"][title], span[title]')
+            );
+            let title = '';
+            for (const cand of titleCandidates) {
+              const t = (cand.getAttribute('title') || cand.textContent || '').trim();
+              if (t && !timeRe.test(t)) {
+                title = t;
+                break;
+              }
+            }
 
             // Detección estricta de estado SIN LEER (múltiples selectores en español e inglés)
             const unreadSelectors = [
@@ -337,9 +391,8 @@ class WhatsAppBridgeWorker:
             ];
             let hasUnread = unreadSelectors.some((s) => Boolean(row.querySelector(s)));
 
-            // Respaldo: badge numérico pequeño o marcador de chat marcado como no leído
             if (!hasUnread) {
-              const badges = Array.from(row.querySelectorAll('span[aria-label]'));
+              const badges = Array.from(row.querySelectorAll('span[aria-label], div[aria-label]'));
               for (const b of badges) {
                 const al = (b.getAttribute('aria-label') || '').toLowerCase();
                 if (al.includes('no le') || al.includes('unread')) {
@@ -351,66 +404,245 @@ class WhatsAppBridgeWorker:
 
             const spans = Array.from(row.querySelectorAll('span[dir="ltr"], span[dir="auto"]'))
               .map((s) => (s.textContent || '').trim())
-              .filter(Boolean);
-            const preview = spans.length > 1 ? spans[spans.length - 1] : '';
+              .filter((txt) => txt && txt !== title && !timeRe.test(txt));
+            const preview = spans.length ? spans[spans.length - 1] : '';
             const hasAudioPreview = Boolean(
               row.querySelector('[data-icon*="audio"], [data-icon*="ptt"], [data-testid*="audio"]') ||
               /mensaje de voz|voice message|audio|0:\d\d|\d:\d\d/i.test(preview)
             );
-            const isGroup = Boolean(row.querySelector('[data-icon="default-group"], [data-testid="default-group"]'));
+            const isGroup = Boolean(row.querySelector('[data-icon="default-group"], [data-testid="default-group"], [data-icon="default-community"]'));
             return { idx, title, preview, hasUnread, hasAudioPreview, isGroup };
           }).filter((r) => r.title);
         }
         """
         try:
             return page.evaluate(script) or []
-        except Exception:
+        except Exception as err:
+            self._log(f"Error leyendo lista lateral #pane-side: {err}")
             return []
+
+    def _read_main_header(self, page) -> Dict[str, Any]:
+        script = """
+        () => {
+          const main = document.querySelector('#main');
+          if (!main) return { hasMain: false, headerTitle: '', msgCount: 0 };
+          const headerTitleEl = main.querySelector(
+            'header [data-testid="conversation-info-header-chat-title"], header span[dir="auto"][title], header span[title], header span[dir="auto"]'
+          );
+          const headerTitle = headerTitleEl
+            ? (headerTitleEl.getAttribute('title') || headerTitleEl.textContent || '').trim()
+            : '';
+          const msgCount = main.querySelectorAll(
+            'div.message-in, div.message-out, div[data-id^="true_"], div[data-id^="false_"]'
+          ).length;
+          return { hasMain: true, headerTitle, msgCount };
+        }
+        """
+        try:
+            res = page.evaluate(script)
+            return res if isinstance(res, dict) else {"hasMain": False, "headerTitle": "", "msgCount": 0}
+        except Exception:
+            return {"hasMain": False, "headerTitle": "", "msgCount": 0}
+
+    def _header_matches_target(self, header_title: str, target_title: str) -> bool:
+        h = (header_title or "").strip().lower()
+        t = (target_title or "").strip().lower()
+        if not h or not t:
+            return False
+        if h == t or h in t or t in h:
+            return True
+        hp = database.normalize_phone_id(header_title)
+        tp = database.normalize_phone_id(target_title)
+        return len(hp) >= 7 and hp == tp
+
+    def _dispatch_cdp_click(self, page, x: float, y: float) -> bool:
+        """
+        Envía eventos reales de mouse vía CDP (isTrusted=true: pointerdown/mousedown/mouseup/click)
+        directamente a la pestaña de WhatsApp Web SIN robar foco ni mover el mouse de Windows.
+        """
+        cdp = None
+        try:
+            cdp = page.context.new_cdp_session(page)
+            cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y, "button": "none"})
+            time.sleep(0.05)
+            cdp.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1},
+            )
+            time.sleep(0.06)
+            cdp.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1},
+            )
+            return True
+        except Exception as err:
+            self._log(f"Aviso CDP click ({x:.0f},{y:.0f}): {err}")
+            return False
+        finally:
+            if cdp is not None:
+                try:
+                    cdp.detach()
+                except Exception:
+                    pass
 
     def _safe_open_read_chat(self, page, target_title: str) -> bool:
         """
         Abre un chat ÚNICAMENTE si vuelve a confirmar en vivo que NO tiene indicador de no leído
-        y que NO hay llamada entrante sonando.
+        y que NO hay llamada entrante sonando. Usa eventos mousedown/mouseup confiables (CDP) sobre
+        la celda interna del chat (WhatsApp Web abre chats en onMouseDown) y verifica que #main cargó.
         """
         if self._has_incoming_call(page):
             with self._lock:
                 self.calls_ignored_count += 1
             return False
 
-        script = """
+        prev_main = self._read_main_header(page)
+        if prev_main.get("hasMain") and self._header_matches_target(prev_main.get("headerTitle", ""), target_title):
+            # Ya está abierto este mismo chat en #main
+            return True
+
+        locate_script = r"""
         (targetTitle) => {
           const pane = document.querySelector('#pane-side');
-          if (!pane) return { opened: false, reason: 'no_pane' };
-          const rows = Array.from(pane.querySelectorAll('[role="listitem"], [role="row"]'));
+          if (!pane) return { found: false, reason: 'no_pane' };
+          let rows = Array.from(pane.querySelectorAll('[role="listitem"], [role="row"]'));
+          if (!rows.length) rows = Array.from(pane.querySelectorAll('[data-testid="cell-frame-container"]'));
+
+          const timeRe = /^(\d{1,2}:\d{2}(\s?[ap]\.?\s?m\.?)?|ayer|hoy|yesterday|today)$/i;
           for (const row of rows) {
-            const titleEl = row.querySelector('span[dir="auto"][title], span[title]');
-            const title = titleEl ? (titleEl.getAttribute('title') || titleEl.textContent || '').trim() : '';
+            const titleCandidates = Array.from(
+              row.querySelectorAll('[data-testid="cell-frame-title"] span[title], [data-testid="cell-frame-title"] span[dir="auto"], span[dir="auto"][title], span[title]')
+            );
+            let titleEl = null;
+            let title = '';
+            for (const cand of titleCandidates) {
+              const t = (cand.getAttribute('title') || cand.textContent || '').trim();
+              if (t && !timeRe.test(t)) {
+                titleEl = cand;
+                title = t;
+                break;
+              }
+            }
             if (title !== targetTitle) continue;
 
             // Doble verificación en vivo: si se acaba de volver NO LEÍDO, abortar sin hacer clic
-            const isUnread = Boolean(
+            let isUnread = Boolean(
               row.querySelector(
-                '[aria-label*="no leído"], [aria-label*="no leido"], [aria-label*="unread"], [data-testid="icon-unread-count"], [data-icon="unread-count"]'
+                '[aria-label*="no leído"], [aria-label*="no leido"], [aria-label*="no leídos"], [aria-label*="no leidos"], [aria-label*="unread"], [data-testid="icon-unread-count"], [data-icon="unread-count"]'
               )
             );
-            if (isUnread) return { opened: false, reason: 'unread_protected' };
+            if (!isUnread) {
+              const badges = Array.from(row.querySelectorAll('span[aria-label], div[aria-label]'));
+              for (const b of badges) {
+                const al = (b.getAttribute('aria-label') || '').toLowerCase();
+                if (al.includes('no le') || al.includes('unread')) {
+                  isUnread = true;
+                  break;
+                }
+              }
+            }
+            if (isUnread) return { found: false, reason: 'unread_protected' };
 
-            row.click();
-            return { opened: true, reason: 'ok' };
+            row.scrollIntoView({ block: 'nearest' });
+            const clickTarget =
+              row.querySelector('[data-testid="cell-frame-container"]') ||
+              row.querySelector('[role="gridcell"]') ||
+              titleEl ||
+              row;
+            const rect = clickTarget.getBoundingClientRect();
+            const fallbackRect = row.getBoundingClientRect();
+            const r = rect.width > 10 && rect.height > 10 ? rect : fallbackRect;
+            if (r.width <= 0 || r.height <= 0) {
+              return { found: false, reason: 'zero_box' };
+            }
+            return {
+              found: true,
+              reason: 'ok',
+              cx: r.left + Math.min(r.width * 0.45, 160),
+              cy: r.top + r.height * 0.5
+            };
           }
-          return { opened: false, reason: 'not_found' };
+          return { found: false, reason: 'not_found' };
         }
         """
-        try:
-            res = page.evaluate(script, target_title)
-            if isinstance(res, dict) and res.get("opened"):
-                time.sleep(0.9)
-                return True
-            if isinstance(res, dict) and res.get("reason") == "unread_protected":
-                with self._lock:
-                    self.unread_protected_count += 1
+
+        synthetic_mousedown_script = r"""
+        ({ targetTitle, cx, cy }) => {
+          const pane = document.querySelector('#pane-side');
+          if (!pane) return false;
+          let rows = Array.from(pane.querySelectorAll('[role="listitem"], [role="row"]'));
+          if (!rows.length) rows = Array.from(pane.querySelectorAll('[data-testid="cell-frame-container"]'));
+          for (const row of rows) {
+            const titleEl = row.querySelector('[data-testid="cell-frame-title"] span[title], span[dir="auto"][title], span[title]');
+            const title = titleEl ? (titleEl.getAttribute('title') || titleEl.textContent || '').trim() : '';
+            if (title !== targetTitle) continue;
+            const target =
+              titleEl ||
+              row.querySelector('[data-testid="cell-frame-container"]') ||
+              row.querySelector('[role="gridcell"]') ||
+              row;
+            const opts = { bubbles: true, cancelable: true, view: window, button: 0, buttons: 1, clientX: cx, clientY: cy };
+            try { target.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerType: 'mouse', isPrimary: true })); } catch {}
+            target.dispatchEvent(new MouseEvent('mousedown', opts));
+            try { target.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0, pointerType: 'mouse', isPrimary: true })); } catch {}
+            target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+            target.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0 }));
+            return true;
+          }
+          return false;
+        }
+        """
+
+        def _wait_for_main_switch(max_wait_sec: float) -> bool:
+            deadline = time.time() + max_wait_sec
+            prev_title = prev_main.get("headerTitle", "")
+            while time.time() < deadline:
+                cur = self._read_main_header(page)
+                if cur.get("hasMain"):
+                    cur_title = cur.get("headerTitle", "")
+                    if self._header_matches_target(cur_title, target_title):
+                        if cur.get("msgCount", 0) > 0 or (time.time() + 0.35) >= deadline:
+                            return True
+                    elif cur_title and cur_title != prev_title and cur.get("msgCount", 0) > 0:
+                        return True
+                time.sleep(0.25)
             return False
-        except Exception:
+
+        try:
+            loc = page.evaluate(locate_script, target_title)
+            if not isinstance(loc, dict) or not loc.get("found"):
+                reason = loc.get("reason") if isinstance(loc, dict) else "unknown"
+                if reason == "unread_protected":
+                    with self._lock:
+                        self.unread_protected_count += 1
+                    self._log(f"Chat '{target_title}' protegido (marcado NO leído justo antes de abrir).")
+                else:
+                    self._log(f"No se pudo ubicar chat '{target_title}' ({reason}).")
+                return False
+
+            cx = float(loc["cx"])
+            cy = float(loc["cy"])
+
+            # Intento 1: click real confiable vía CDP (funciona incluso con la pestaña en segundo plano)
+            self._dispatch_cdp_click(page, cx, cy)
+            if _wait_for_main_switch(1.6):
+                time.sleep(0.45)
+                return True
+
+            # Intento 2: secuencia completa pointerdown -> mousedown -> mouseup -> click sobre la celda interna
+            page.evaluate(synthetic_mousedown_script, {"targetTitle": target_title, "cx": cx, "cy": cy})
+            if _wait_for_main_switch(1.8):
+                time.sleep(0.45)
+                return True
+
+            cur = self._read_main_header(page)
+            self._log(
+                f"Aviso: se hizo clic en '{target_title}' pero #main no cambió "
+                f"(actual='{cur.get('headerTitle', '')}', hasMain={cur.get('hasMain')})."
+            )
+            return False
+        except Exception as err:
+            self._log(f"Error abriendo chat '{target_title}': {err}")
             return False
 
     def _scroll_open_conversation_up(self, page) -> None:
@@ -533,16 +765,16 @@ class WhatsAppBridgeWorker:
 
     def _read_full_open_conversation(self, page) -> Dict[str, Any]:
         """
-        Escanea el hilo abierto completo (texto + notas de voz con extracción y transcripción).
+        Escanea el hilo abierto completo (texto + adjuntos + notas de voz con transcripción).
         """
         self._scroll_open_conversation_up(page)
 
-        script = """
+        script = r"""
         () => {
           const main = document.querySelector('#main');
           if (!main) return null;
           const headerTitleEl = main.querySelector(
-            'header span[dir="auto"][title], header span[title], header [data-testid="conversation-info-header-chat-title"]'
+            'header [data-testid="conversation-info-header-chat-title"], header span[dir="auto"][title], header span[title], header span[dir="auto"]'
           );
           const headerTitle = headerTitleEl ? (headerTitleEl.getAttribute('title') || headerTitleEl.textContent || '').trim() : '';
 
@@ -550,23 +782,67 @@ class WhatsAppBridgeWorker:
           const headerSubEl = main.querySelector('header span[title*="+"], header [data-testid="conversation-info-header-chat-subtitle"]');
           const headerSub = headerSubEl ? (headerSubEl.textContent || '').trim() : '';
 
-          const allNodes = Array.from(main.querySelectorAll('div.message-in, div.message-out'));
+          let allNodes = Array.from(main.querySelectorAll('div.message-in, div.message-out'));
+          if (!allNodes.length) {
+            allNodes = Array.from(main.querySelectorAll('div[data-id^="true_"], div[data-id^="false_"]'));
+          }
+          if (!allNodes.length) {
+            const preNodes = Array.from(main.querySelectorAll('[data-pre-plain-text]'));
+            allNodes = preNodes.map((n) => n.closest('div[role="row"], div[data-id]') || n.parentElement).filter(Boolean);
+          }
+
           const startOffset = Math.max(0, allNodes.length - 50);
           const slice = allNodes.slice(startOffset);
 
           const messages = slice.map((node, localIdx) => {
             const globalIdx = startOffset + localIdx;
-            const isOut = node.classList.contains('message-out');
+            const dataId = node.getAttribute('data-id') || '';
+            const isOut =
+              node.classList.contains('message-out') ||
+              dataId.startsWith('true_') ||
+              Boolean(node.closest('.message-out'));
+
             const pre = node.querySelector('[data-pre-plain-text]');
             const meta = pre ? (pre.getAttribute('data-pre-plain-text') || '') : '';
-            const textEls = Array.from(node.querySelectorAll('span.selectable-text'));
-            const text = textEls.map((el) => (el.innerText || el.textContent || '').trim()).filter(Boolean).join('\\n').trim();
+
+            let textEls = Array.from(node.querySelectorAll('span.selectable-text, [data-testid="selectable-text"]'));
+            if (!textEls.length) {
+              textEls = Array.from(node.querySelectorAll('.copyable-text span[dir="ltr"], .copyable-text span[dir="auto"]'));
+            }
+            // Evitar texto duplicado cuando hay spans anidados
+            const elSet = new Set(textEls);
+            const leafTextEls = textEls.filter((el) => {
+              let p = el.parentElement;
+              while (p && p !== node) {
+                if (elSet.has(p)) return false;
+                p = p.parentElement;
+              }
+              return true;
+            });
+            let text = leafTextEls
+              .map((el) => (el.innerText || el.textContent || '').trim())
+              .filter(Boolean)
+              .join('\n')
+              .trim();
 
             const isAudio = Boolean(
-              node.querySelector('audio, [data-testid="audio-play"], [data-icon="audio-play"], [data-icon="ptt-status"], button[aria-label*="mensaje de voz"], button[aria-label*="voice message"]')
+              node.querySelector('audio, [data-testid="audio-play"], [data-icon="audio-play"], [data-icon="ptt-status"], button[aria-label*="mensaje de voz"], button[aria-label*="voice message"], button[aria-label*="Reproducir"]')
             );
             const trEl = node.querySelector('[data-testid="audio-transcription"], [data-testid*="transcript"]');
             const domTranscript = trEl ? (trEl.innerText || trEl.textContent || '').trim() : '';
+
+            // Si es media sin texto (foto/video/documento/ubicación), dejar registro claro
+            if (!text && !isAudio) {
+              if (node.querySelector('img[src^="blob:"], [data-testid="image-thumb"]')) {
+                text = '📷 Imagen enviada en WhatsApp';
+              } else if (node.querySelector('video, [data-testid="video-thumb"], [data-icon="media-play"]')) {
+                text = '🎥 Video enviado en WhatsApp';
+              } else if (node.querySelector('[data-testid="document-thumb"], [data-icon*="document"]')) {
+                text = '📄 Documento enviado en WhatsApp';
+              } else if (node.querySelector('[data-testid="location-thumb"], a[href*="maps.google"], a[href*="maps.app"]')) {
+                text = '📍 Ubicación compartida en WhatsApp';
+              }
+            }
 
             return {
               domIndex: globalIdx,
@@ -583,7 +859,8 @@ class WhatsAppBridgeWorker:
         """
         try:
             conv = page.evaluate(script) or {}
-        except Exception:
+        except Exception as err:
+            self._log(f"Error leyendo conversación abierta en #main: {err}")
             return {}
 
         if not conv or not conv.get("messages"):
@@ -634,6 +911,7 @@ class WhatsAppBridgeWorker:
             pass
 
     def _run_loop(self) -> None:
+        self._log("Iniciando Chrome dedicado (perfil asistente_chrome_profile, CDP 9335)...")
         if not launch_isolated_chrome(open_app_tab=True):
             self._set_state(
                 "error",
@@ -673,12 +951,11 @@ class WhatsAppBridgeWorker:
                 except Exception:
                     pass
 
+                self._log("Chrome conectado correctamente. Esperando sesión de WhatsApp Web...")
+
                 while not self._stop_event.is_set():
                     self._mute_whatsapp_tab(page)
-                    try:
-                        pane_visible = page.locator("#pane-side").is_visible(timeout=800)
-                    except Exception:
-                        pane_visible = False
+                    pane_visible = self._is_pane_side_ready(page)
 
                     if not pane_visible:
                         qr = self._capture_qr_screenshot(page)
@@ -710,7 +987,17 @@ class WhatsAppBridgeWorker:
                         "connected",
                         "Escaneando últimos chats en WhatsApp Web (Opción B: 1–5 chats/ciclo · Solo lectura · Sin abrir no leídos).",
                     )
-                    self._scan_once(page)
+                    scan_stats = self._scan_once(page)
+
+                    # Si WhatsApp recién inició sesión y la lista lateral aún está hidratando (0 filas),
+                    # reintentar en 4s en vez de entrar de una vez en la pausa larga de 17-97s.
+                    if scan_stats.get("visibleRows", 0) == 0:
+                        self._set_state(
+                            "connected",
+                            "⏳ WhatsApp conectado · esperando a que cargue la lista de chats (reintento en 4s)...",
+                        )
+                        self._wait_interruptible(4.0)
+                        continue
 
                     self.cycle_count += 1
                     self.cycles_since_rest += 1
@@ -731,6 +1018,9 @@ class WhatsAppBridgeWorker:
                 except Exception:
                     pass
         except Exception as err:
+            with self._lock:
+                self.last_error = str(err)
+            self._log(f"ERROR fatal en puente Chrome: {err}")
             self._set_state("error", f"Error en puente Chrome: {err}")
 
     def _pause_and_review_app(self, wait_sec: float, is_extended_rest: bool = False) -> None:
@@ -761,12 +1051,13 @@ class WhatsAppBridgeWorker:
                 if review.get("changed")
                 else f" ({review.get('reviewed', 0)} chats del app al día)"
             )
+            self._log(f"{rest_label} ({secs}s) · App revisado{extra}.")
             self._set_state(
                 "connected",
                 f"⏸️ {rest_label} en WhatsApp ({secs}s) · App revisado{extra}.",
             )
-        except Exception:
-            pass
+        except Exception as err:
+            self._log(f"Aviso durante revisión en pausa: {err}")
 
         self._wait_interruptible(wait_sec)
         with self._lock:
@@ -819,7 +1110,9 @@ class WhatsAppBridgeWorker:
             return 2, "updated"
         return 3, "unchanged"
 
-    def _scan_once(self, page) -> None:
+    def _scan_once(self, page) -> Dict[str, int]:
+        stats = {"visibleRows": 0, "candidates": 0, "opened": 0, "inserted": 0, "unreadProtected": 0}
+
         # 0) Si hay nube configurada, primero jalar novedades (trae todos los 'Resuelto' marcados en otros dispositivos)
         if config.CLOUDFLARE_WORKER_URL:
             self.sync_cloud_bidirectional(push_after=False)
@@ -827,9 +1120,16 @@ class WhatsAppBridgeWorker:
         if self._has_incoming_call(page):
             with self._lock:
                 self.calls_ignored_count += 1
-            return
+            return stats
 
         rows = self._read_visible_chat_rows(page)
+        stats["visibleRows"] = len(rows)
+        if not rows:
+            with self._lock:
+                self.last_scan_summary = "0 filas detectadas en #pane-side (esperando carga de chats)"
+            self._log(self.last_scan_summary)
+            return stats
+
         stage_map = database.get_client_stage_map(self.room_key)
         now_ts = time.time()
 
@@ -843,8 +1143,14 @@ class WhatsAppBridgeWorker:
                 continue
             candidates.append((prio, idx, reason, row))
         candidates.sort(key=lambda item: (item[0], item[1]))
+        stats["candidates"] = len(candidates)
 
         cycle_limit = random.randint(config.CHATS_PER_CYCLE_MIN, config.CHATS_PER_CYCLE_MAX)
+        self._log(
+            f"Pasada #{self.cycle_count + 1}: {len(rows)} chats visibles, "
+            f"{len(candidates)} candidatos (límite ciclo={cycle_limit})."
+        )
+
         for prio, _idx, reason, row in candidates[:cycle_limit]:
             if self._stop_event.is_set() or self._has_incoming_call(page):
                 break
@@ -855,9 +1161,11 @@ class WhatsAppBridgeWorker:
 
             # REGLA 1: CHAT SIN LEER -> JAMÁS ABRIRLO (solo registrar vista previa sin hacer clic)
             if row.get("hasUnread"):
+                stats["unreadProtected"] += 1
                 with self._lock:
                     self.unread_protected_count += 1
                 self._last_seen_row_sig[title] = row_sig
+                self._log(f"Chat '{title}' SIN LEER -> protegido (solo vista previa).")
                 if preview:
                     is_out = preview.lower().startswith(("tú:", "tu:", "you:"))
                     clean_preview = preview.split(":", 1)[1].strip() if is_out and ":" in preview else preview
@@ -873,29 +1181,36 @@ class WhatsAppBridgeWorker:
                         auto_suggest=True,
                     )
                     if res.get("inserted"):
+                        stats["inserted"] += 1
                         with self._lock:
                             self.messages_synced += 1
                             if res.get("autoSuggested"):
                                 self.auto_suggestions_generated += 1
+                        self._log(f"  -> Vista previa registrada para '{title}' (ID={res.get('phoneId')}).")
                         if config.CLOUDFLARE_WORKER_URL:
                             self.sync_cloud_bidirectional(push_after=True)
                 continue
 
-            # REGLA 2: CHAT YA LEÍDO (nuevo, resuelto o actualizado) -> abrir, escanear completo + audios pasivos y generar opciones
+            # REGLA 2: CHAT YA LEÍDO (nuevo, resuelto o actualizado) -> abrir con evento CDP confiable, escanear completo y guardar
+            self._set_state("connected", f"🔍 Abriendo chat leído '{title}' ({reason})...")
+            self._log(f"Abriendo chat leído '{title}' (motivo={reason})...")
             if not self._safe_open_read_chat(page, title):
                 continue
 
+            stats["opened"] += 1
             self._last_opened_at[title] = time.time()
             conv = self._read_full_open_conversation(page)
             self._last_seen_row_sig[title] = row_sig
 
-            if conv and conv.get("messages"):
-                msgs = conv["messages"]
+            msgs = conv.get("messages") if isinstance(conv, dict) else None
+            if msgs:
                 last = msgs[-1]
                 identifier = conv.get("headerTitle") or title
                 if len(database.normalize_phone_id(identifier)) < 7 and conv.get("headerSub"):
                     if len(database.normalize_phone_id(conv["headerSub"])) >= 7:
                         identifier = conv["headerSub"]
+
+                self._log(f"  -> Leídos {len(msgs)} mensajes de '{identifier}' (último={last.get('direction')}).")
 
                 # Si el chat estaba 'resuelto' y el último mensaje sigue siendo nuestro (outbound), no lo reabrimos
                 if reason == "resuelto" and last.get("direction") == "outbound":
@@ -914,17 +1229,55 @@ class WhatsAppBridgeWorker:
                     auto_suggest=True,
                 )
                 if res.get("inserted"):
+                    stats["inserted"] += 1
+                    with self._lock:
+                        self.messages_synced += 1
+                        if res.get("autoSuggested"):
+                            self.auto_suggestions_generated += 1
+                    self._log(
+                        f"  -> Guardado en App (ID={res.get('phoneId')}, sugerencia={'SI' if res.get('autoSuggested') else 'NO'})."
+                    )
+                    if config.CLOUDFLARE_WORKER_URL:
+                        self.sync_cloud_bidirectional(push_after=True)
+                else:
+                    self._log(f"  -> Sin novedad nueva para '{identifier}' ({res.get('reason')}).")
+            elif preview:
+                # Respaldo si #main no devolvió burbujas de texto pero sí había vista previa
+                is_out = preview.lower().startswith(("tú:", "tu:", "you:"))
+                clean_preview = preview.split(":", 1)[1].strip() if is_out and ":" in preview else preview
+                res = database.correlate_whatsapp_message(
+                    room_key=self.room_key,
+                    raw_phone_or_title=title,
+                    contact_name=title,
+                    message_text=clean_preview,
+                    direction="outbound" if is_out else "inbound",
+                    unread_protected=False,
+                    auto_suggest=True,
+                )
+                if res.get("inserted"):
+                    stats["inserted"] += 1
                     with self._lock:
                         self.messages_synced += 1
                         if res.get("autoSuggested"):
                             self.auto_suggestions_generated += 1
                     if config.CLOUDFLARE_WORKER_URL:
                         self.sync_cloud_bidirectional(push_after=True)
+            else:
+                self._log(f"  -> Chat '{title}' abierto pero sin mensajes extraíbles.")
 
             time.sleep(max(1.5, config.CHAT_INSPECT_PAUSE_SEC))
 
+        summary = (
+            f"{stats['visibleRows']} visibles · {stats['candidates']} candidatos · "
+            f"{stats['opened']} abiertos · {stats['inserted']} guardados · "
+            f"{stats['unreadProtected']} no leídos protegidos"
+        )
         with self._lock:
             self.last_scan_at = _utc_now()
+            self.last_scan_summary = summary
+            self.last_error = ""
+        self._log(f"Resumen pasada: {summary}")
+        return stats
 
     def _wait_interruptible(self, seconds: float) -> None:
         self._scan_now_event.clear()

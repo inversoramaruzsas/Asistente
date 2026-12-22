@@ -262,6 +262,8 @@
         bridge: Boolean(found.bridge),
         antigravityLocal: Boolean(found.antigravityLocal),
         engineLabel: found.engineLabel || "",
+        lanUrl: found.lanUrl || "",
+        cloudMirrorConfigured: Boolean(found.cloudMirrorConfigured),
         baseUrl: foundBase
       };
     } else {
@@ -273,6 +275,8 @@
         bridge: false,
         antigravityLocal: false,
         engineLabel: "",
+        lanUrl: "",
+        cloudMirrorConfigured: false,
         baseUrl: ""
       };
     }
@@ -1576,13 +1580,19 @@
     if (syncBox) {
       if (cloudHealth.kv && cloudHealth.platform === "local-bridge") {
         syncBox.className = "status-box ok";
-        syncBox.innerHTML = `<strong>☁️ Sincronización automática ACTIVA (Puente SQLite en tu PC)</strong> · Todos los navegadores de tu equipo (Chrome, Edge, Brave, Opera) comparten automáticamente tus clientes, historiales, Gantt y API Key cifrada.${lastCloudSyncAt ? ` Última sync: ${escapeHtml(formatWaListTime(lastCloudSyncAt))}.` : ""}`;
+        const lanHtml = cloudHealth.lanUrl
+          ? ` En tu celular (mismo Wi-Fi) abre: <code>${escapeHtml(cloudHealth.lanUrl)}</code>.`
+          : "";
+        const cloudHtml = cloudHealth.cloudMirrorConfigured
+          ? " <strong>Nube 24/7 ACTIVA</strong> (sincroniza también por 4G/5G y con el PC apagado)."
+          : " Para ver cambios fuera de tu Wi-Fi o con el PC apagado, conecta arriba la URL de Nube 24/7.";
+        syncBox.innerHTML = `<strong>☁️ Sincronización automática ACTIVA (Puente SQLite PC + Wi-Fi)</strong> ·${lanHtml}${cloudHtml}${lastCloudSyncAt ? ` Última sync: ${escapeHtml(formatWaListTime(lastCloudSyncAt))}.` : ""}`;
       } else if (cloudHealth.kv) {
         syncBox.className = "status-box ok";
-        syncBox.innerHTML = `<strong>☁️ Sincronización automática ACTIVA (Cloudflare KV)</strong> · Tus clientes, chats, Gantt y API Key cifrada se guardan automáticamente en la nube entre todos tus navegadores y celulares.${lastCloudSyncAt ? ` Última sync: ${escapeHtml(formatWaListTime(lastCloudSyncAt))}.` : ""}`;
+        syncBox.innerHTML = `<strong>☁️ Sincronización automática ACTIVA (Nube 24/7)</strong> · Tus clientes, chats, Gantt y etapa Resuelto se sincronizan automáticamente entre tu PC y tu celular en cualquier red.${lastCloudSyncAt ? ` Última sync: ${escapeHtml(formatWaListTime(lastCloudSyncAt))}.` : ""}`;
       } else {
         syncBox.className = "status-box";
-        syncBox.innerHTML = `<strong>💾 Guardado solo en este navegador.</strong> Para sincronizar automáticamente entre todos los navegadores de tu PC ejecuta <code>bridge\\iniciar_puente.bat</code>, o despliega en <strong>Cloudflare Workers con KV</strong> para sincronizar también con tu celular.`;
+        syncBox.innerHTML = `<strong>💾 Este dispositivo está en modo solo local (GitHub Pages es estático).</strong> Para ver los chats actualizados desde otro dispositivo: 1) en el mismo Wi-Fi abre la dirección <code>http://&lt;IP-DE-TU-PC&gt;:8765</code> que muestra el puente; o 2) pega arriba tu URL de Nube 24/7 (Cloudflare Worker / Google Cloud) para sincronizar también en 4G/5G.`;
       }
     }
     openSheet("sheetAiConfig");
@@ -1623,30 +1633,39 @@
       const st = await stResp.json();
       const qr = qrResp.ok ? await qrResp.json() : {};
 
-      const statsLine = `Mensajes: <strong>${st.messagesSynced || 0}</strong> · Sugerencias auto: <strong>${st.autoSuggestionsGenerated || 0}</strong> · Revisiones app (pausa): <strong>${st.appReviewsDone || 0}</strong> · Audios transcritos: <strong>${st.audiosTranscribed || 0}</strong> · No leídos protegidos: <strong>${st.unreadProtectedCount || 0}</strong> · Nube PC↔Cel: <strong>${st.cloudMirrorConfigured ? "ON" : "Local PC"}</strong>`;
+      const statsLine = `Mensajes: <strong>${st.messagesSynced || 0}</strong> · Sugerencias auto: <strong>${st.autoSuggestionsGenerated || 0}</strong> · Revisiones app (pausa): <strong>${st.appReviewsDone || 0}</strong> · Audios transcritos: <strong>${st.audiosTranscribed || 0}</strong> · No leídos protegidos: <strong>${st.unreadProtectedCount || 0}</strong> · Nube PC↔Cel: <strong>${st.cloudMirrorConfigured ? "ON" : "Solo Wi-Fi/PC"}</strong>`;
+      const scanDiagLine = st.lastScanSummary
+        ? `<div class="hint" style="margin-top:4px;">📋 Último ciclo: ${escapeHtml(st.lastScanSummary)}</div>`
+        : "";
+      const errLine = st.lastError
+        ? `<div class="hint" style="margin-top:4px;color:#b91c1c;">⚠️ Último error: ${escapeHtml(st.lastError)}</div>`
+        : "";
+      const lanBox = st.lanUrl
+        ? `<div class="hint" style="margin-top:6px;padding:6px 8px;border-radius:8px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.25);">📱 <strong>Abrir en tu celular (mismo Wi-Fi):</strong> <a href="${escapeHtml(st.lanUrl)}" target="_blank" rel="noopener"><code>${escapeHtml(st.lanUrl)}</code></a>${st.cloudMirrorConfigured ? " · ☁️ Nube 24/7 activa." : " · Para 4G/5G fuera de Wi-Fi conecta Nube 24/7 en ⚙️ IA y Nube."}</div>`
+        : "";
 
       if (st.status === "connected") {
         statusBox.className = "status-box ok";
-        statusBox.innerHTML = `<strong>${st.inPauseMode ? "⏸️ En pausa WhatsApp · Operando en App" : "🟢 WhatsApp Web conectado (Opción B · Solo lectura)"}</strong> · ${escapeHtml(st.detail || "")}<div style="margin-top:4px;">CDP <code>${st.cdpPort}</code> · ${statsLine}${st.lastScanAt ? ` · Último escaneo: ${escapeHtml(formatWaListTime(st.lastScanAt))}` : ""}</div>`;
+        statusBox.innerHTML = `<strong>${st.inPauseMode ? "⏸️ En pausa WhatsApp · Operando en App" : "🟢 WhatsApp Web conectado (Opción B · Solo lectura)"}</strong> · ${escapeHtml(st.detail || "")}<div style="margin-top:4px;">CDP <code>${st.cdpPort}</code> · ${statsLine}${st.lastScanAt ? ` · Último escaneo: ${escapeHtml(formatWaListTime(st.lastScanAt))}` : ""}</div>${scanDiagLine}${errLine}${lanBox}`;
         qrBox.innerHTML = `<strong style="color:var(--wa-green-dark);font-size:0.95rem;">✅ Sesión WhatsApp Business activa</strong>
           <div class="hint">Escanea 1–5 chats/ciclo (pausas 17–97 s y descanso 31–138 s cada 3–8 pasadas), respeta no leídos/llamadas y aprovecha cada pausa para revisar y actualizar tus chats del app.</div>`;
       } else if (st.status === "awaiting_qr" && qr.qrDataUrl) {
         statusBox.className = "status-box";
-        statusBox.innerHTML = `<strong>🟡 Esperando escaneo de QR oficial</strong> · ${escapeHtml(st.detail || "")}`;
+        statusBox.innerHTML = `<strong>🟡 Esperando escaneo de QR oficial</strong> · ${escapeHtml(st.detail || "")}${lanBox}`;
         qrBox.innerHTML = `<strong style="font-size:0.86rem;">Escanea este QR desde WhatsApp Business</strong>
           <img src="${qr.qrDataUrl}" alt="Código QR oficial de WhatsApp Web" />
           <div class="hint">WhatsApp Business → Menú (⋮) → Dispositivos vinculados → Vincular dispositivo</div>`;
       } else if (st.status === "starting") {
         statusBox.className = "status-box";
-        statusBox.innerHTML = `<strong>⏳ Iniciando Chrome aislado...</strong> · ${escapeHtml(st.detail || "")}`;
+        statusBox.innerHTML = `<strong>⏳ Iniciando Chrome aislado...</strong> · ${escapeHtml(st.detail || "")}${lanBox}`;
         qrBox.innerHTML = `<strong>Cargando QR oficial de WhatsApp Web...</strong><div class="hint">Espera unos segundos mientras abre el perfil dedicado (CDP ${st.cdpPort}).</div>`;
       } else if (st.status === "error") {
         statusBox.className = "status-box";
         statusBox.style.borderColor = "#dc2626";
-        statusBox.innerHTML = `<strong>⚠️ Aviso del puente:</strong> ${escapeHtml(st.detail || "Revisa la consola del puente.")}`;
+        statusBox.innerHTML = `<strong>⚠️ Aviso del puente:</strong> ${escapeHtml(st.detail || "Revisa la consola del puente.")}${errLine}${lanBox}`;
       } else {
         statusBox.className = "status-box ok";
-        statusBox.innerHTML = `<strong>✅ Puente local SQLite conectado</strong> · ${statsLine}`;
+        statusBox.innerHTML = `<strong>✅ Puente local SQLite conectado</strong> · ${statsLine}${scanDiagLine}${lanBox}`;
         qrBox.innerHTML = `<strong>Listo para vincular WhatsApp Web</strong><div class="hint">Pulsa <strong>▶️ Iniciar Chrome (QR)</strong> para cargar el QR oficial aquí mismo.</div>`;
       }
 
@@ -2619,13 +2638,30 @@
     $("btnSaveAiConfig").addEventListener("click", async () => {
       aiConfig = readAiFormConfig();
       STORAGE.saveAiConfig(aiConfig);
+      if (cloudHealth.platform === "local-bridge") {
+        try {
+          const base = getBridgeBaseUrl();
+          await fetch(`${base}/api/bridge/config`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              cloudWorkerUrl: aiConfig.cloudflareWorkerUrl || "",
+              room: SYNC.getRoomKey(aiConfig)
+            })
+          });
+        } catch {
+          // Ignorar si puente no está disponible en este momento
+        }
+      }
       await probeCloudflareHealth();
       if (cloudHealth.kv) scheduleAutoCloudPush();
       updateAiPill();
       updateSyncIndicator();
       closeSheet("sheetAiConfig");
       showToast(
-        ENGINE.hasRealAiConfigured(aiConfig, cloudHealth.ai)
+        aiConfig.cloudflareWorkerUrl
+          ? "☁️ URL de Nube 24/7 guardada y sincronizada con el puente."
+          : ENGINE.hasRealAiConfigured(aiConfig, cloudHealth.ai)
           ? `🧠 IA Real guardada (${getEffectiveEngineLabel()}).`
           : "Configuración guardada en este navegador."
       );
@@ -2748,12 +2784,12 @@
       }
     });
 
-    // Polling rápido (8s) para el Puente Local PC (novedades de WhatsApp en tiempo casi real)
+    // Polling rápido (5s) para el Puente Local PC / Wi-Fi (novedades de WhatsApp en tiempo casi real)
     setInterval(() => {
       if (cloudHealth.kv && cloudHealth.platform === "local-bridge") {
         autoPullCloud(true);
       }
-    }, 8000);
+    }, 5000);
 
     // Reloj Yopal + sincronización remota (Cloudflare KV) cada 35s
     setInterval(() => {

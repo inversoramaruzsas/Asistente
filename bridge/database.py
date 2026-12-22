@@ -283,7 +283,7 @@ def correlate_whatsapp_message(
             "encryptedAiConfig": None,
         }
 
-        clients = state.get("clients", [])
+        clients = [c for c in state.get("clients", []) if not (isinstance(c, dict) and c.get("isDemo"))]
         client = next((c for c in clients if c.get("id") == phone_id), None)
         is_new_client = False
 
@@ -371,8 +371,9 @@ def correlate_whatsapp_message(
                 main_entry["audioEngine"] = audio_meta.get("engine") or ""
             existing_msgs.append(main_entry)
 
-        auto_suggested = False
         reopened_from_resolved = False
+        needs_suggestion = False
+        client_snapshot: Optional[Dict[str, Any]] = None
 
         if direction == "inbound":
             # Si estaba marcado como 'resuelto' y el cliente volvió a responder -> QUITAR etiqueta 'resuelto' para avisar novedad
@@ -388,42 +389,63 @@ def correlate_whatsapp_message(
                     }
                 )
 
-            # Generar de inmediato opciones de respuesta usando IA local (sin API Key)
-            if auto_suggest and config.AUTO_GENERATE_NEXT_STEP:
-                try:
-                    import auto_suggester
-                    suggestion_msg = auto_suggester.generate_next_step(client)
-                    suggestion_msg["sourceEventHash"] = event_hash
-                    existing_msgs.append(suggestion_msg)
-                    auto_suggested = True
-                except Exception:
-                    auto_suggested = False
-
             client["pendingWaInbound"] = {
                 "text": clean_text,
                 "receivedAt": now_iso,
                 "contactName": contact_name or client.get("name") or phone_id,
                 "unreadProtected": bool(unread_protected),
-                "suggestionReady": auto_suggested,
+                "suggestionReady": False,
                 "reopenedFromResolved": reopened_from_resolved,
                 "hasAudio": bool(audio_meta),
             }
             client["alertSnoozedUntil"] = None
+            if auto_suggest and config.AUTO_GENERATE_NEXT_STEP:
+                needs_suggestion = True
+                client_snapshot = json.loads(json.dumps(client, ensure_ascii=False))
 
+        # Guardar DE INMEDIATO el cliente y sus mensajes antes de liberar _LOCK (cero bloqueo a /api/sync)
         client["updatedAt"] = now_iso
         state["clients"] = clients
         state["updatedAt"] = now_iso
         save_room_state(room_key, state, merge_existing=False)
 
-        return {
-            "inserted": True,
-            "isNewClient": is_new_client,
-            "reopenedFromResolved": reopened_from_resolved,
-            "phoneId": phone_id,
-            "updatedAt": now_iso,
-            "autoSuggested": auto_suggested,
-            "unreadProtected": bool(unread_protected),
-        }
+    # Generar sugerencia FUERA del candado _LOCK para no bloquear la UI ni /api/sync
+    auto_suggested = False
+    if needs_suggestion and client_snapshot is not None:
+        try:
+            import auto_suggester
+            suggestion_msg = auto_suggester.generate_next_step(client_snapshot)
+            suggestion_msg["sourceEventHash"] = event_hash
+            detected_proj_id = client_snapshot.get("projectId")
+
+            with _LOCK:
+                st2 = get_room_state(room_key)
+                if st2 and isinstance(st2.get("clients"), list):
+                    c2 = next((c for c in st2["clients"] if c.get("id") == phone_id), None)
+                    if c2 is not None:
+                        if detected_proj_id:
+                            c2["projectId"] = detected_proj_id
+                        c2.setdefault("messages", []).append(suggestion_msg)
+                        if isinstance(c2.get("pendingWaInbound"), dict):
+                            c2["pendingWaInbound"]["suggestionReady"] = True
+                        sug_iso = _utc_now_iso()
+                        c2["updatedAt"] = sug_iso
+                        st2["updatedAt"] = sug_iso
+                        save_room_state(room_key, st2, merge_existing=False)
+                        auto_suggested = True
+        except Exception as err:
+            print(f"[Puente DB] Aviso generando sugerencia para {phone_id}: {err}", flush=True)
+            auto_suggested = False
+
+    return {
+        "inserted": True,
+        "isNewClient": is_new_client,
+        "reopenedFromResolved": reopened_from_resolved,
+        "phoneId": phone_id,
+        "updatedAt": now_iso,
+        "autoSuggested": auto_suggested,
+        "unreadProtected": bool(unread_protected),
+    }
 
 
 def run_app_self_review(room_key: str, max_updates: int = 3) -> Dict[str, Any]:
@@ -432,7 +454,7 @@ def run_app_self_review(room_key: str, max_updates: int = 3) -> Dict[str, Any]:
     - Revisa los propios chats del app sin tocar WhatsApp Web.
     - Afina el proyecto detectado a partir del historial de conversación.
     - Genera recomendaciones de próximo paso para clientes activos cuyo último mensaje
-      del cliente aún no tenga una sugerencia generada posterior.
+      del cliente aún no tenga una sugerencia generada posterior (sin bloquear _LOCK).
     """
     import auto_suggester
 
@@ -440,63 +462,73 @@ def run_app_self_review(room_key: str, max_updates: int = 3) -> Dict[str, Any]:
         state = get_room_state(room_key)
         if not state or not isinstance(state.get("clients"), list):
             return {"reviewed": 0, "updatedProjects": 0, "generatedSuggestions": 0, "changed": False}
+        clients_copy = json.loads(json.dumps(state["clients"], ensure_ascii=False))
 
+    reviewed = 0
+    project_updates: Dict[str, str] = {}
+    new_suggestions: Dict[str, Dict[str, Any]] = {}
+
+    for client in clients_copy:
+        if not isinstance(client, dict) or client.get("isDemo"):
+            continue
+        cid = str(client.get("id") or "")
+        if not cid:
+            continue
+        reviewed += 1
+        msgs = client.get("messages") or []
+        if not msgs:
+            continue
+
+        # 1) Afinar proyecto detectado con base en los mensajes recientes del chat
+        combined = " ".join(str(m.get("text") or "") for m in msgs[-10:])
+        detected = auto_suggester.detect_project(combined, client.get("projectId") or "shalom")
+        if detected and detected.get("id") and detected["id"] != client.get("projectId"):
+            client["projectId"] = detected["id"]
+            project_updates[cid] = detected["id"]
+
+        # 2) Completar sugerencias faltantes para clientes activos (no cerrados, no resueltos, no en pausa)
+        if len(new_suggestions) >= max_updates:
+            continue
+        if client.get("stage") in ("cerrado", "resuelto", "pausa"):
+            continue
+
+        meaningful = [
+            m for m in msgs if m.get("role") in ("client", "history_client", "context", "assistant", "history_advisor")
+        ]
+        if not meaningful:
+            continue
+        last_meaningful = meaningful[-1]
+        if last_meaningful.get("role") in ("client", "history_client", "context"):
+            try:
+                suggestion_msg = auto_suggester.generate_next_step(client)
+                suggestion_msg["generatedDuringPause"] = True
+                new_suggestions[cid] = suggestion_msg
+            except Exception as err:
+                print(f"[Puente DB] Aviso revisión en pausa para {cid}: {err}", flush=True)
+
+    changed = bool(project_updates or new_suggestions)
+    if changed:
         now_iso = _utc_now_iso()
-        reviewed = 0
-        updated_projects = 0
-        generated_suggestions = 0
-        changed = False
+        with _LOCK:
+            st = get_room_state(room_key)
+            if st and isinstance(st.get("clients"), list):
+                for c in st["clients"]:
+                    cid = str(c.get("id") or "")
+                    if cid in project_updates:
+                        c["projectId"] = project_updates[cid]
+                        c["updatedAt"] = now_iso
+                    if cid in new_suggestions:
+                        c.setdefault("messages", []).append(new_suggestions[cid])
+                        if isinstance(c.get("pendingWaInbound"), dict):
+                            c["pendingWaInbound"]["suggestionReady"] = True
+                        c["updatedAt"] = now_iso
+                st["updatedAt"] = now_iso
+                save_room_state(room_key, st, merge_existing=False)
 
-        for client in state["clients"]:
-            if not isinstance(client, dict) or client.get("isDemo"):
-                continue
-            reviewed += 1
-            msgs = client.get("messages") or []
-            if not msgs:
-                continue
-
-            # 1) Afinar proyecto detectado con base en los mensajes recientes del chat
-            combined = " ".join(str(m.get("text") or "") for m in msgs[-10:])
-            detected = auto_suggester.detect_project(combined, client.get("projectId") or "shalom")
-            if detected and detected.get("id") and detected["id"] != client.get("projectId"):
-                client["projectId"] = detected["id"]
-                client["updatedAt"] = now_iso
-                updated_projects += 1
-                changed = True
-
-            # 2) Completar sugerencias faltantes para clientes activos (no cerrados, no resueltos, no en pausa)
-            if generated_suggestions >= max_updates:
-                continue
-            if client.get("stage") in ("cerrado", "resuelto", "pausa"):
-                continue
-
-            meaningful = [
-                m for m in msgs if m.get("role") in ("client", "history_client", "context", "assistant", "history_advisor")
-            ]
-            if not meaningful:
-                continue
-            last_meaningful = meaningful[-1]
-            if last_meaningful.get("role") in ("client", "history_client", "context"):
-                try:
-                    suggestion_msg = auto_suggester.generate_next_step(client)
-                    suggestion_msg["generatedDuringPause"] = True
-                    msgs.append(suggestion_msg)
-                    if isinstance(client.get("pendingWaInbound"), dict):
-                        client["pendingWaInbound"]["suggestionReady"] = True
-                    client["updatedAt"] = now_iso
-                    generated_suggestions += 1
-                    changed = True
-                except Exception:
-                    pass
-
-        if changed:
-            state["updatedAt"] = now_iso
-            save_room_state(room_key, state, merge_existing=False)
-
-        return {
-            "reviewed": reviewed,
-            "updatedProjects": updated_projects,
-            "generatedSuggestions": generated_suggestions,
-            "changed": changed,
-        }
+    return {
+        "reviewed": reviewed,
+        "updatedProjects": len(project_updates),
+        "generatedSuggestions": len(new_suggestions),
+        "changed": changed,
+    }
 

@@ -66,7 +66,7 @@ window.MARUZ_STORAGE = (() => {
       visito: "visita_terreno",
       negociacion: "pronto_cierre"
     };
-    const valid = new Set(["contacto", "cita_programada", "visita_terreno", "pronto_cierre", "cerrado", "pausa"]);
+    const valid = new Set(["contacto", "cita_programada", "visita_terreno", "pronto_cierre", "resuelto", "cerrado", "pausa"]);
     if (valid.has(stage)) return stage;
     return map[stage] || "contacto";
   }

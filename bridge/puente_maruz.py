@@ -256,7 +256,13 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
                         f"{'ASESOR' if t.get('role') == 'assistant' else 'CLIENTE'}: {str(t.get('content') or '')[:1500]}"
                         for t in turns[-18:]
                     )
-                    full_prompt = f"{system_prompt}\n\nCONVERSACIÓN:\n{turns_txt}\n\nDevuelve SOLO el JSON válido solicitado."
+                    full_prompt = (
+                        f"{system_prompt}\n\n"
+                        f"CONVERSACIÓN:\n{turns_txt}\n\n"
+                        "RECORDATORIO: Usa todo el portafolio de 24 proyectos de Inversora Maruz (nunca te cierres solo en Shalom), "
+                        "respeta la estructura corta RESPONDE -> MOTIVA -> CIERRA con saltos de línea, emojis y CTA para el siguiente paso. "
+                        "Devuelve SOLO el JSON válido solicitado."
+                    )
                     ag_res = antigravity_local.generate_with_antigravity(full_prompt)
                     if ag_res and ag_res.get("option1"):
                         self._send_json(
@@ -269,20 +275,27 @@ class MaruzBridgeHandler(BaseHTTPRequestHandler):
                         )
                         return
 
-                # 2) Respaldo inmediato 100% local (sin API Key) usando las reglas y precios oficiales Maruz
-                last_user = ""
-                for t in reversed(turns):
-                    if t.get("role") != "assistant":
-                        last_user = str(t.get("content") or "")
-                        break
+                # 2) Respaldo inmediato 100% local (sin API Key) con historial completo y los 24 proyectos Maruz
+                pseudo_messages = []
+                user_texts = []
+                for t in turns[-18:]:
+                    content = str(t.get("content") or "").strip()
+                    if not content:
+                        continue
+                    if t.get("role") == "assistant":
+                        pseudo_messages.append({"role": "history_advisor", "text": content})
+                    else:
+                        pseudo_messages.append({"role": "client", "text": content})
+                        user_texts.append(content)
+                combined_user = " ".join(user_texts[-6:])
                 pseudo_client = {
                     "phone": "cliente",
                     "name": "",
                     "projectId": "shalom",
                     "stage": "contacto",
-                    "messages": [{"role": "client", "text": last_user}],
+                    "messages": pseudo_messages or [{"role": "client", "text": ""}],
                 }
-                proj = auto_suggester.detect_project(last_user, "shalom")
+                proj = auto_suggester.detect_project(combined_user, "shalom")
                 sched = auto_suggester._get_yopal_schedule()
                 native = auto_suggester._generate_native_suggestion(pseudo_client, proj, sched)
                 self._send_json(

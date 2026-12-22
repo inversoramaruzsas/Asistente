@@ -204,8 +204,28 @@ window.MARUZ_ENGINE = (() => {
     return Boolean(aiConfig?.apiKey);
   }
 
+  function buildFullPortfolioSummary() {
+    const groups = [
+      { key: "Terrenos", icon: "🏡", title: "TERRENOS (90 m² a 200 m²)" },
+      { key: "Parcelas", icon: "🌱", title: "PARCELAS PRODUCTIVAS (300 m² a 1.000 m²)" },
+      { key: "Campestre", icon: "🌳", title: "VIVIENDA CAMPESTRE (500 m² a 2.000+ m²)" }
+    ];
+    return groups
+      .map((g) => {
+        const items = (DATA.PROJECTS || []).filter((p) => p.category === g.key);
+        const lines = items.map((p) => {
+          const km = p.distYopalKm ? `~${p.distYopalKm} km de Yopal` : "Casanare";
+          const offer = p.ofertas?.[0]?.resumen || "Consultar en asesoría";
+          return `  - ${p.name} | ${p.vereda} (${km}) | ${p.area} | ${offer}${p.mapsUrl ? ` | GPS: ${p.mapsUrl}` : ""}`;
+        });
+        return `${g.icon} ${g.title}:\n${lines.join("\n")}`;
+      })
+      .join("\n\n");
+  }
+
   /**
-   * Construye el System Prompt completo enfatizando el análisis real del historial importado y capturas.
+   * Construye el System Prompt completo con los 24 proyectos reales de Inversora Maruz,
+   * análisis del historial/capturas y formato corto RESPONDE -> MOTIVA -> CIERRA con CTA.
    */
   function buildSystemPrompt(matrix, project, client, schedule, learning) {
     const ofertasText = (project.ofertas || []).map((o) => `• ${o.label}: ${o.resumen}`).join("\n");
@@ -223,24 +243,42 @@ window.MARUZ_ENGINE = (() => {
           .join("\n")
       : "- Prioriza Doble Alternativa, Sentido de Urgencia, Miopía de Valor y Compromiso de Vehículo.";
 
+    const alreadyGreeted = (client.messages || []).some(
+      (m) => m.role === "history_advisor" || m.role === "assistant"
+    );
+    const fullPortfolioText = buildFullPortfolioSummary();
+
     return `${matrix.masterRules}
 
-INSTRUCCIÓN CRÍTICA DE ANÁLISIS REAL Y COHERENCIA:
-- Analiza CADA mensaje del historial importado (.txt/.zip/.rar), las notas de voz transcritas ([Audio transcrito]), las notas de avance y TODAS las capturas de pantalla adjuntas antes de redactar.
-- NUNCA respondas con una plantilla genérica: adapta el mensaje al detalle específico que preguntó u objetó este cliente.
-- Si una sugerencia previa está marcada como [RESUELTO — YA ENVIADA AL CLIENTE] o si en el historial ya saludaste o compartiste precios, NO repitas ese saludo ni la tabla entera; continúa coherentemente con el siguiente paso.
-- Si hay capturas de pantalla o audios transcritos, extrae explícitamente lo que dijo el cliente en ellos y menciónalo en "aiAnalysis".
+INSTRUCCIONES CRÍTICAS DE CUMPLIMIENTO OBLIGATORIO:
+1) PORTAFOLIO REAL DE 24 PROYECTOS (NUNCA TE ENCIERRES SOLO EN SHALOM):
+   - El "Proyecto referencial del chat" (${project.name}) es solo una etiqueta inicial. Tienes abajo los 24 proyectos reales de Inversora Maruz S.A.S. en Casanare.
+   - Si el cliente pide información, precios o ubicación de "todos los lotes", "todos los proyectos", "qué opciones tienen" o compara zonas/tamaños, RESPONDE DE VERDAD con un resumen bien organizado de los proyectos reales del portafolio (agrupados en 🏡 Terrenos, 🌱 Parcelas y 🌳 Campestres con vereda, km de Yopal, áreas/precios clave y enlace del Atlas ${matrix.atlasUrl}) — ¡NUNCA respondas solo con Shalom ni evadas la pregunta!
+   - Si pregunta por un proyecto específico distinto a Shalom (ej. Cristo Santo, Pentecostés, Tierra Prometida, Jireh, Samara, Elohim, Yeshua, Baruc, Asiel, Abiel, etc.), contesta con los datos exactos de ESE proyecto.
+2) ESTRUCTURA OBLIGATORIA EN CADA OPCIÓN: RESPONDE → MOTIVA → CIERRA (sin escribir las palabras "Responde", "Motiva" o "Cierra"):
+   - RESPONDE: contesta de forma directa, concreta y útil lo que pidió el cliente, usando saltos de línea, viñetas claras y emojis (📍 🏡 🌱 🌳 💰 ✨ 🚗). Si pide información detallada o ubicación de todos los lotes, entrega los proyectos reales del portafolio de forma clara y agrupada.
+   - MOTIVA: 1 bloque breve (1–2 líneas con emoji ✨) destacando valorización, respaldo de 24 proyectos en Casanare y asesoría + vehículo empresarial sin costo.
+   - CIERRA (CTA CLARO PARA EL SIGUIENTE PASO): termina SIEMPRE con 1 pregunta concreta que active el siguiente paso (elegir qué proyecto/zona prefiere para enviarle plano PDF + GPS, o confirmar cita en doble alternativa *${schedule.primaryPair}* en vehículo propio o de la empresa).
+3) RESPUESTAS MÁS CORTAS, AIREADAS Y CON SALUDO EXACTO:
+   - Cero bloques largos ni relleno repetitivo. Escribe líneas cortas y aireadas (idealmente 8 a 18 palabras por línea) separadas con saltos de línea. En consultas puntuales: 55 a 90 palabras máximo en 3 bloques cortos. En consultas de "todos los lotes/proyectos": viñetas compactas y escaneables + 1 línea motivacional + 1 CTA directo.
+   - SALUDO SEGÚN HORA REAL DE YOPAL: Ahora en Yopal es ${schedule.timeDisplay} → el saludo correcto es ÚNICAMENTE "${schedule.greeting}" (PROHIBIDO decir "Buenos días" si es tarde/noche).
+   - ${alreadyGreeted ? 'YA hubo mensajes previos en este chat: NO repitas saludo ni presentación completa ("le saluda Jean Carlos, asesor de..."); entra directo a responder con cordialidad.' : `Primer contacto: preséntate breve ("${schedule.greeting}, le saluda ${matrix.advisorName} de ${matrix.companyName}").`}
+4) ANÁLISIS REAL DEL HISTORIAL Y CAPTURAS:
+   - Analiza cada mensaje previo, audio transcrito y captura adjunta para no repetir información ya enviada ([RESUELTO — YA ENVIADA AL CLIENTE]) y adaptar el siguiente paso al detalle exacto del cliente.
 
 DATOS OPERATIVOS ACTUALES:
 - Asesor: ${matrix.advisorName} (${matrix.companyName})
 - Oficina: ${matrix.officeAddress}
-- Hora actual en Yopal, Casanare: ${schedule.dateLabel}, ${schedule.timeDisplay} (saludo: "${schedule.greeting}")
+- Hora actual en Yopal, Casanare: ${schedule.dateLabel}, ${schedule.timeDisplay} (saludo obligatorio: "${schedule.greeting}")
 - Horarios sugeridos urgentes: ${schedule.primaryPair} (alternativa: ${schedule.secondaryPair} ${schedule.weekendHint})
-- Capacitación y recursos: ${matrix.trainingUrl} | Atlas: ${matrix.atlasUrl}
+- Capacitación y planos: ${matrix.trainingUrl} | Atlas interactivo con mapas de los 24 proyectos: ${matrix.atlasUrl}
 
 ${matrix.shalomHighlight}
 
-PROYECTO ACTIVO: ${project.name} (${project.category} · ${project.vereda})
+PORTAFOLIO COMPLETO INVERSORA MARUZ (24 PROYECTOS REALES EN CASANARE):
+${fullPortfolioText}
+
+PROYECTO REFERENCIAL DEL CHAT: ${project.name} (${project.category} · ${project.vereda})
 - Área: ${project.area} | Cuotas partes: ${project.cuotasPartes || "Ver plano"} | Distancia Yopal: ${project.distYopalKm ? project.distYopalKm + " km" : "Casanare"}
 - Lectura del predio: ${project.lectura}
 - Ofertas vigentes:
@@ -262,14 +300,14 @@ ${topClosingsText}
 
 DEVUELVE ÚNICAMENTE JSON VÁLIDO CON ESTAS CLAVES EXACTAS:
 {
-  "aiAnalysis": "Resumen táctico en 2-3 frases explicando qué analizaste del historial real del cliente, sus audios y capturas, en qué punto exacto va la conversación y por qué elegiste este enfoque.",
-  "option1": "Mensaje completo Opción 1 listo para copiar y pegar en WhatsApp (primera persona como Jean Carlos, trato de usted, sin escribir las palabras RESPONDE/MOTIVA/CIERRA, con > al inicio de todo párrafo de más de 20 palabras).",
+  "aiAnalysis": "Resumen táctico en 1-2 frases explicando qué pidió el cliente, qué proyectos del portafolio aplican y por qué elegiste este enfoque.",
+  "option1": "Mensaje Opción 1 listo para WhatsApp: corto/escaneable, con saltos de línea y emojis, flujo RESPONDE -> MOTIVA -> CIERRA (CTA claro para el siguiente paso), primera persona como Jean Carlos, trato de usted, saludo exacto '${schedule.greeting}' (sin repetir si ya saludó), sin escribir RESPONDE/MOTIVA/CIERRA, y con > solo si alguna línea supera 20 palabras.",
   "closingTechnique1": "Nombre de la técnica de los 14 cierres aplicada en Opción 1",
-  "option2": "Mensaje completo Opción 2 variando enfoque y cierre, también listo para copiar y pegar y con > en párrafos de más de 20 palabras.",
+  "option2": "Mensaje Opción 2 más breve o con enfoque alternativo (ej. por presupuesto/cercanía), también con saltos de línea, emojis y CTA directo de cierre.",
   "closingTechnique2": "Nombre de la técnica de los 14 cierres aplicada en Opción 2",
-  "reminder": "Mensaje de recordación de cita personalizado (mencionando vehículo empresa/propio, oficina La Esperanza, 100% asumido sin costo y avisar ante eventualidad para ceder oportunidad a otra familia).",
+  "reminder": "Mensaje corto de recordación de cita (máximo 55-75 palabras, con saltos de línea, emojis, vehículo sin costo, oficina La Esperanza y aviso previo para ceder el cupo a otra familia).",
   "graphicRecommendations": ["Recomendación gráfica concreta 1", "Recomendación gráfica concreta 2"],
-  "grokmeTips": "Recurso específico de capacitacion.grok.me recomendado ahora.",
+  "grokmeTips": "Recurso específico de capacitacion.grok.me o Atlas Maruz recomendado ahora.",
   "tacticalNote": "Siguiente micro-paso recomendado para Jean Carlos.",
   "suggestedStage": "contacto|resuelto|cita_programada|visita_terreno|pronto_cierre|cerrado|pausa"
 }`;
@@ -616,6 +654,9 @@ DEVUELVE ÚNICAMENTE JSON VÁLIDO CON ESTAS CLAVES EXACTAS:
       .replace(/[\u0300-\u036f]/g, "");
 
     if (!norm.trim()) return hist.alreadyGreeted ? "followup_active" : "general_intro";
+    if (/(todos los lotes|todos los proyectos|todos sus lotes|todos sus proyectos|ubicacion de todos|donde estan todos|que proyectos|cuales proyectos|otros proyectos|mas proyectos|catalogo|portafolio|lista de proyectos|que lotes tienen|opciones de lotes|todos los terrenos)/.test(norm)) {
+      return "portfolio_all";
+    }
     if (/(recordat|recordac|confirmar cita|manana voy|hoy voy|ya voy|confirmo asistencia)/.test(norm)) return "reminder";
     if (/(caro|costoso|no tengo plata|sin dinero|muy alto|no me alcanza|inicial muy alta|presupuesto bajo)/.test(norm)) return "objection_price";
     if (/(pensar|consultar|esposa|esposo|pareja|familia|mas adelante|despues|luego le aviso|otro mes)/.test(norm)) return "objection_think";
@@ -629,25 +670,23 @@ DEVUELVE ÚNICAMENTE JSON VÁLIDO CON ESTAS CLAVES EXACTAS:
   }
 
   function buildReminderMessage(client, project, matrix, schedule) {
-    const clientSalutation = client.name ? `Estimado/a ${client.name}` : "Buen día";
+    const clientSalutation = client.name ? `Estimado/a ${client.name}` : schedule.greeting;
     const fechaTxt = client.appointmentDate ? `el ${client.appointmentDate}` : schedule.nextDayLabel;
     const horaTxt = client.appointmentSlot || schedule.urgentSingle.replace(/^hoy a las |^mañana a las /, "");
     const transportTxt =
       client.transport === "propio"
-        ? "en su vehículo propio, saliendo desde nuestra oficina o en punto coordinado"
+        ? "en su vehículo propio"
         : client.transport === "oficina"
-        ? `en nuestra oficina ubicada en ${matrix.officeAddress}`
-        : `con vehículo de la empresa, conductor y equipo técnico calificado dispuesto especialmente para usted, saliendo desde nuestra oficina en ${matrix.officeAddress}`;
+        ? `en nuestra oficina (${matrix.officeAddress})`
+        : `con vehículo y equipo técnico de la empresa sin costo desde nuestra oficina (${matrix.officeAddress})`;
 
     return `${clientSalutation}, le saluda ${matrix.advisorName} de ${matrix.companyName} 🤝
 
-Paso a recordarle con mucho gusto nuestra cita confirmada para conocer *${project.name}* (${project.vereda}), programada para *${fechaTxt} a las ${horaTxt}* ${transportTxt}.
+📅 Le recuerdo nuestra cita para conocer *${project.name}* *${fechaTxt} a las ${horaTxt}* ${transportTxt}.
 
-✅ Su asesoría personalizada, el acompañamiento técnico en ruta y la logística son asumidos al 100% por Inversora Maruz, sin ningún costo para usted.
+✨ Todo el acompañamiento es 100% sin costo; si surge alguna eventualidad, le agradezco avisarnos con tiempo para ceder el cupo a otra familia 🙌
 
-Para nosotros su puntualidad y compromiso son fundamentales, ya que tenemos personal calificado y logística reservados exclusivamente para su recorrido. En caso de presentarse alguna eventualidad que le impida asistir, le agradezco enormemente confirmarme con anticipación para poder brindarle esta gran oportunidad a otra familia y aprovechar de la mejor manera el tiempo y los recursos de nuestro equipo. 🙌
-
-¿Me confirma por favor con un *"Sí, confirmado"* que seguimos firmes para las *${horaTxt}*?`;
+¿Me confirma con *"Sí, confirmado"* para las *${horaTxt}*?`;
   }
 
   function generateNativeResponse({ client, project, matrix, userInput, mode, quoteRuleEnabled, learning }) {
@@ -656,24 +695,23 @@ Para nosotros su puntualidad y compromiso son fundamentales, ya que tenemos pers
     const intent = detectIntent(userInput, mode, hist);
     const greet = client.name ? `${schedule.greeting}, ${client.name}` : `${schedule.greeting}`;
     const introSelf = hist.alreadyGreeted
-      ? `${greet}, continuando con lo que venimos conversando`
-      : `${greet}, le saluda ${matrix.advisorName}, asesor de ${matrix.companyName}`;
+      ? `${greet}`
+      : `${greet}, le saluda ${matrix.advisorName} de ${matrix.companyName}`;
     const isShalom = project.id === "shalom";
 
-    const vehicleCommitmentParagraph = `Le brindo asesoría totalmente personalizada y, si lo desea, ponemos a su disposición un vehículo de la empresa con conductor y equipo técnico calificado para acompañarlo en la ruta (o si prefiere ir en su vehículo propio, no hay ningún inconveniente). Todo esto lo asume 100% Inversora Maruz sin ningún costo para usted; por eso le pido confirmar con seguridad su asistencia y, si surgiera alguna eventualidad, avisarnos a tiempo para darle la oportunidad a otra familia.`;
-
+    const vehicleShort = `🚗 Visita guiada en vehículo de la empresa 100% sin costo (o propio), confirmando puntualidad.`;
     const officeLine = `📍 Oficina: ${matrix.officeAddress}.`;
 
-    const shalomPlanList = `🏡 *Proyecto ${project.name}* (${project.vereda} · 90 m² · a solo 6 km de Yopal):
-• *Contado con bono:* Precio $12.000.000 menos *bono de $2.000.000* → le queda en *$10.000.000* 🔥
-• *Entrega inmediata:* Inicial de *$2.000.000* + saldo de $18.000.000 en *36 cuotas de $500.000* 🔑
-• *Opción básica:* Terreno en $30.000.000 con *100 cuotas de $300.000* (firma contrato desde la 1.ª cuota y se le entrega el terreno al acumular $3.500.000) ✅`;
+    const shalomPlanList = `🏡 *Shalom* (La Pedrera · 90 m² · 6 km de Yopal):
+• *Contado:* $10.000.000 (con bono $2M) 🔥
+• *Entrega inmediata:* $2M inicial + 36 cuotas de $500.000 🔑
+• *Básica:* 100 cuotas de $300.000 (entrega al acumular $3.5M) ✅`;
 
     const otherPlanList =
       project.ofertas && project.ofertas.length
-        ? `🏡 *Proyecto ${project.name}* (${project.vereda} · ${project.area}${project.distYopalKm ? ` · a ~${project.distYopalKm} km de Yopal` : ""}):\n` +
+        ? `🏡 *${project.name}* (${project.vereda} · ${project.area}${project.distYopalKm ? ` · ~${project.distYopalKm} km de Yopal` : ""}):\n` +
           project.ofertas.map((o) => `• *${o.label}:* ${o.resumen}`).join("\n")
-        : `🏡 *Proyecto ${project.name}* (${project.vereda} · ${project.area}): condiciones preferenciales vigentes en asesoría personalizada.`;
+        : `🏡 *${project.name}* (${project.vereda} · ${project.area}): condiciones vigentes en asesoría personalizada.`;
 
     const planList = isShalom ? shalomPlanList : otherPlanList;
 
@@ -685,134 +723,166 @@ Para nosotros su puntualidad y compromiso son fundamentales, ya que tenemos pers
     let tacticalNote = "";
     const graphicRecommendations = [];
 
-    if (intent === "price" || intent === "general_intro") {
+    if (intent === "portfolio_all") {
+      closingTechnique1 = "Cierre de Prueba + Doble Alternativa";
+      closingTechnique2 = "Miopía de Valor + Micro-Acuerdo";
+
+      option1 = `${hist.alreadyGreeted ? "¡Con mucho gusto! Le" : `${introSelf} 🤝 Le`} comparto la ubicación de nuestros *24 proyectos* en Casanare 📍
+
+🏡 *Terrenos urbanos/cercanos (90 a 200 m²):*
+• *Cristo Santo:* La Guafilla (~1,8 km)
+• *Samara* (~3 km) y *Pentecostés* (~8 km): San Rafael de Morichal
+• *Shalom:* La Pedrera (~6 km · desde $10M o $300k/mes)
+• *Elohim:* Tilodirán (~35 km · 200 m²) y *Luz de Horizonte*
+
+🌱 *Parcelas productivas (300 a 1.000 m²):*
+• *Tierra Prometida* (Yopitos, ~18 km · entrega inmediata)
+• *Asiel* y *Abiel* (Tiestal, ~19–21 km)
+• *Santa Gracia* (Tacarimena, ~24 km) y *Leche Miel* (La Alemania)
+
+🌳 *Vivienda Campestre (500 a 2.000 m²):*
+• *Jireh* (El Caimán, ~7 km) y *Yeshua* (Manantiales, ~13 km)
+• *Ian*, *Baruc*, *Shekinah*, *Shaddai* y *Yahve* (Sirivana, 10–17 km)
+• *Milagros* (Picón), *Yannis* (Yopitos) y *Rey de Reyes* (Tacarimena)
+• *Peña de Horeb* (Patimena), *Edén* (Quebradaseca) y *Adonay*
+
+🗺️ Mapa interactivo: ${matrix.atlasUrl}
+
+✨ Respaldo de *24 desarrollos en Casanare* y salida en vehículo empresarial 100% sin costo.
+
+¿Cuál tipo prefiere (*terreno 90 m², parcela o campestre*) para enviarle plano + GPS y agendar *${schedule.primaryPair}*?`;
+
+      option2 = `${hist.alreadyGreeted ? "¡Claro que sí!" : `${introSelf} 🌟`} Tenemos *24 proyectos en Casanare* según su meta:
+
+📍 *Más cerca a Yopal (90 m²):* *Cristo Santo* (1,8 km), *Samara* (3 km), *Shalom* (6 km) y *Pentecostés* (8 km).
+💰 *Mayor economía:* *Shalom* ($10M contado o $300k/mes) y *Elohim* (200 m² en $10M).
+🌳 *Parcelas y Campestres:* *Jireh* (7 km), *Baruc* / *Ian* / *Shekinah* (Sirivana), *Yeshua*, *Tierra Prometida*, *Asiel*, *Abiel* y *Santa Gracia*.
+
+🚗 Visitamos los que prefiera en vehículo de la empresa sin costo (o vehículo propio).
+
+¿Qué zona o presupuesto le interesa para pasarle ubicación exacta y reservar *${schedule.primaryPair}*?`;
+
+      graphicRecommendations.push(
+        `Compartir el Atlas interactivo de los 24 proyectos (${matrix.atlasUrl}) + 2 fotos aéreas de las zonas que prefiera el cliente.`,
+        "Adjuntar foto de salida a terreno con vehículo empresarial para incentivar visita."
+      );
+      tacticalNote = "Cliente pidió todos los lotes: usa Opción 1 (mapa completo de los 24 proyectos) u Opción 2 (agrupado por cercanía/presupuesto) para filtrar su favorito y agendar.";
+    } else if (intent === "price" || intent === "general_intro") {
       closingTechnique1 = "Doble Alternativa + Urgencia de Agenda";
       closingTechnique2 = "Cierre de Prueba + Compromiso de Vehículo";
+      const introClean = introSelf.replace(/\.+$/, "");
 
-      option1 = `${introSelf}. Con mucho gusto le comparto los valores vigentes de *${project.name}* para que elija la modalidad que mejor se ajuste a su meta patrimonial:
+      option1 = `${introClean}. Le comparto las condiciones vigentes de *${project.name}* 👇
 
 ${planList}
 
-${vehicleCommitmentParagraph}
+✨ Respaldo de *24 proyectos en Casanare* y asesoría personalizada sin costo.
+${vehicleShort}
 
-${officeLine}
+📍 ¿Agendamos revisión del plano y visita *${schedule.primaryPair}*?`;
 
-Tengo cupos prioritarios disponibles *${schedule.primaryPair}* (horarios oficiales 8:00 a.m., 10:00 a.m., 2:00 p.m. y 4:00 p.m.). ¿Cuál de los dos horarios le queda mejor para revisar el plano y reservar su visita?`;
-
-      option2 = `${introSelf}. ¡Excelente momento para invertir en tierra propia en Casanare! 🌟
+      option2 = `${introClean}. ¡Excelente momento para invertir en tierra propia! 🌟
 
 ${isShalom
-  ? `Hoy *Shalom* tiene la oportunidad más fuerte del portafolio: puede llevárselo de contado con bono en *$10.000.000*, recibir *entrega inmediata* con $2.000.000 de inicial y cuotas de $500.000, o iniciar hoy mismo con la primera cuota de *$300.000* firmando contrato.`
+  ? `🔥 En *Shalom* tiene 3 puertas: *$10M de contado*, *entrega inmediata* con $2M + cuotas de $500.000, o iniciar firmando desde *$300.000/mes*.\n💡 También contamos con otros *23 proyectos* (urbanos desde 1,8 km, parcelas 1.000 m² y campestres).`
   : `${planList}`}
 
-✨ Cuando usted conoce el proyecto directamente en terreno con nuestro equipo técnico, verifica vías, ubicación exacta y escoge los mejores lotes antes de que se agoten.
+🚗 Vamos a conocerlo en vehículo de la empresa sin costo (o vehículo propio).
 
-${vehicleCommitmentParagraph}
-
-Cuénteme, ¿cuál de estas modalidades le llama más la atención y prefiere que nos veamos *${schedule.primaryPair}* (o si le queda mejor, *${schedule.secondaryPair} ${schedule.weekendHint}*)? ¿Vendría en vehículo propio o le asignamos vehículo de la empresa?`;
+¿Qué plan le llama más la atención y nos vemos *${schedule.primaryPair}* o *${schedule.secondaryPair}*?`;
 
       graphicRecommendations.push(
         project.media?.recomendacionGrafica || `Enviar fotos aéreas y plano PDF de ${project.name}.`,
-        "Adjuntar 1 foto de salida a terreno con vehículo y clientes o foto de atención en oficina La Esperanza."
+        "Adjuntar 1 foto de salida a terreno con vehículo o atención en oficina La Esperanza."
       );
-      tacticalNote = "Usa Opción 1 para empujar cita hoy/mañana o Opción 2 para calificar presupuesto y vehículo.";
+      tacticalNote = "Usa Opción 1 para empujar cita hoy/mañana o Opción 2 para calificar plan y ofrecer portafolio.";
     } else if (intent === "location") {
       closingTechnique1 = "Cierre Condicional + Doble Alternativa";
       closingTechnique2 = "Miopía de Valor + Prueba Social";
 
-      option1 = `${greet}, con gusto le confirmo la ubicación exacta de *${project.name}*: está en *${project.vereda}*${project.distYopalKm ? `, a tan solo *~${project.distYopalKm} km de Yopal*` : ""}.
-
-📌 ${project.lectura}
+      option1 = `${hist.alreadyGreeted ? "Con gusto 👇" : `${introSelf.replace(/\.+$/, "")}.`} *${project.name}* queda en *${project.vereda}*${project.distYopalKm ? ` (~${project.distYopalKm} km de Yopal)` : ""}, zona de alta valorización 📍
+${project.mapsUrl ? `🗺️ GPS: ${project.mapsUrl}` : ""}
 
 ${officeLine}
+${vehicleShort}
 
-${vehicleCommitmentParagraph}
+¿Revisamos el plano y salimos a conocerlo *${schedule.primaryPair}*?`;
 
-Si le muestro hoy mismo el plano de vías y el punto exacto en pantalla, ¿le queda mejor que nos veamos en oficina o salgamos a conocerlo *${schedule.primaryPair}*?`;
+      option2 = `${greet}, *${project.name}* está en *${project.vereda}*${project.distYopalKm ? ` (~${project.distYopalKm} km de Yopal)` : ""} 🗺️
 
-      option2 = `${greet}, claro que sí. *${project.name}* se ubica en *${project.vereda}*${project.distYopalKm ? ` (~${project.distYopalKm} km desde Yopal)` : ""}, y nuestra oficina principal está aquí en *${matrix.officeAddress}* para atenderlo con total respaldo. 🗺️
+✨ Nada reemplaza caminar el terreno y ver vías reales junto a nuestro equipo técnico sin costo (y si desea, también le muestro otras zonas de nuestros *24 proyectos*).
 
-✅ Nada reemplaza caminar el terreno, sentir la ubicación y ver las vías reales junto a nuestro equipo técnico sin ningún costo para usted.
-
-¿Prefiere que le aparte cupo *${schedule.primaryPair}* o le resulta más cómodo *${schedule.secondaryPair} ${schedule.weekendHint}*? Indíqueme si viene en vehículo propio o le asignamos vehículo de la empresa.`;
+¿Apartamos *${schedule.primaryPair}* o *${schedule.secondaryPair}*, en carro propio o de la empresa?`;
 
       graphicRecommendations.push(
-        `Enviar enlace directo de Google Maps (${project.mapsUrl || "ver Atlas Maruz"}) y plano PDF de ${project.name}.`,
-        "Enviar foto de fachada de la oficina en Cra 17 con Cll 19 esquina, Barrio La Esperanza."
+        `Enviar enlace directo de Google Maps (${project.mapsUrl || matrix.atlasUrl}) y plano PDF de ${project.name}.`,
+        "Enviar foto de fachada de la oficina en Barrio La Esperanza."
       );
-      tacticalNote = "Combina mapa/fotos aéreas con invitación inmediata a visita sin costo.";
+      tacticalNote = "Combina mapa/fotos aéreas con CTA corto a visita sin costo.";
     } else if (intent === "schedule_visit") {
       suggestedStage = "cita_programada";
       closingTechnique1 = "Cierre Presuntivo + Compromiso de Vehículo";
       closingTechnique2 = "Doble Alternativa + Urgencia de Cupos";
 
-      option1 = `${greet}, ¡excelente decisión! Conocer *${project.name}* en persona es el mejor paso para invertir con total seguridad. 🙌
-
-Dejo priorizado su espacio en nuestra agenda oficial (8:00 a.m., 10:00 a.m., 2:00 p.m. o 4:00 p.m.) para *${schedule.primaryPair}*.
-
-${vehicleCommitmentParagraph}
+      option1 = `${greet}, ¡excelente decisión! Conocer *${project.name}* en persona le dará total seguridad 🙌
 
 ${officeLine}
+${vehicleShort}
 
-Para confirmar su reserva ahora mismo, por favor indíqueme:
-1️⃣ ¿Qué horario confirma: *${schedule.primaryPair}*?
-2️⃣ ¿Nos acompaña en *vehículo propio* o le asignamos *vehículo de la empresa*?
-3️⃣ ¿Su nombre completo y cuántas personas le acompañan?`;
+Para confirmar su cupo ahora mismo, indíqueme:
+1️⃣ ¿*${schedule.primaryPair}*?
+2️⃣ ¿Vehículo propio o de la empresa?
+3️⃣ Su nombre completo.`;
 
-      option2 = `${greet}, perfecto, me encanta esa determinación para avanzar en *${project.name}*. 🚗✨
+      option2 = `${greet}, con gusto reservo su recorrido guiado a *${project.name}* sin costo 🚗✨
 
-En la cita recibirá asesoría 1 a 1 con plano en mano, verificación de vías y proyección de valorización, todo asumido al 100% por Inversora Maruz.
+${vehicleShort}
 
-Como asignamos vehículo empresarial, conductor y equipo técnico especialmente para su ruta, le agradecemos confirmar con seguridad su horario; ante cualquier eventualidad, avisarnos con tiempo nos permite darle esa oportunidad a otra familia.
-
-¿Confirmamos entonces *${schedule.primaryPair}*, o revisamos cupo para *${schedule.secondaryPair} ${schedule.weekendHint}*?`;
+¿Confirmamos *${schedule.primaryPair}* o *${schedule.secondaryPair} ${schedule.weekendHint}*?`;
 
       graphicRecommendations.push(
         "Enviar foto real de salida a terreno con vehículo empresarial para elevar compromiso.",
-        "Enviar pin de la oficina en Barrio La Esperanza y registrar la fecha de cita en el Gantt."
+        "Enviar pin de la oficina en Barrio La Esperanza y registrar fecha en el Gantt."
       );
-      tacticalNote = "Cliente listo para agendar: fija hora exacta + transporte y pasa a 'Cita programada'.";
+      tacticalNote = "Cliente listo para agendar: fija hora + transporte y pasa a 'Cita programada'.";
     } else if (intent === "objection_price") {
       closingTechnique1 = "Cierre por Rebote + Miopía de Valor";
       closingTechnique2 = "Cierre Benjamín Franklin + Doble Alternativa";
 
-      option1 = `${greet}, le entiendo perfectamente y precisamente por eso diseñamos alternativas muy accesibles para que no tenga que descapitalizarse hoy. 🤝
+      option1 = `${greet}, le entiendo perfectamente; por eso tenemos planes sin descapitalizarse 🤝
 
-En *Shalom* puede asegurar su terreno de 90 m² con nuestra *opción básica de $300.000 mensuales* (100 cuotas): firma contrato desde esa primera cuota de $300.000 y al completar $3.500.000 recibe la entrega del terreno. Y si dispone de $2.000.000 de inicial, tiene *entrega inmediata* con cuotas de $500.000.
+💰 En *Shalom* inicia firmando contrato desde *$300.000/mes* (entrega al acumular $3.5M), o en *Elohim* (200 m²) desde *$500.000* de inicial y cuotas de $350.000.
 
-💡 La clave es congelar precio hoy con una cuota cómoda mientras la tierra se valoriza mes a mes.
+✨ Lo clave es congelar precio hoy mientras la tierra se valoriza.
 
-¿Nos reunimos 15 minutos en oficina (${matrix.officeAddress}) o hacemos una llamada rápida *${schedule.primaryPair}* para armar un plan a la medida de su flujo mensual?`;
+¿Revisamos en 10 min qué plan se ajusta a su flujo *${schedule.primaryPair}*?`;
 
-      option2 = `${greet}, agradezco su sinceridad, porque así puedo presentarle exactamente lo que sí funciona para su bolsillo hoy. ✅
+      option2 = `${greet}, gracias por su sinceridad ✅
 
-• Cuotas directas desde *$300.000 al mes* en Shalom firmando contrato desde el primer pago.
-• Respaldo de ${matrix.companyName} con *24 proyectos en Casanare*.
-• Asesoría y visita a terreno con vehículo empresarial 100% gratis.
+• Cuotas directas desde *$250.000 a $300.000/mes*.
+• Respaldo de *24 proyectos en Casanare*.
+• Asesoría y visita con vehículo empresarial 100% gratis.
 
-${vehicleCommitmentParagraph}
+¿Revisamos *${schedule.primaryPair}* opciones de cuota baja o entrega inmediata?`;
 
-¿Cuál opción revisamos juntos *${schedule.primaryPair}*: iniciar con $300.000/mes o aprovechar la entrega inmediata con $2.000.000?`;
-
-      graphicRecommendations.push("Enviar gráfica comparativa de las 3 modalidades de Shalom destacando cuota de $300.000/mes.");
-      tacticalNote = "Ancla en la cuota de $300.000/mes y quita fricción invitando a cita sin costo.";
+      graphicRecommendations.push("Enviar gráfica comparativa de planes de cuota baja ($250k–$300k/mes).");
+      tacticalNote = "Ancla en cuota baja y quita fricción invitando a revisión rápida sin costo.";
     } else if (intent === "objection_think") {
       closingTechnique1 = "Cierre por Rebote + Oportunidad Perdida";
       closingTechnique2 = "Cierre de Micro-Acuerdo + Doble Alternativa";
 
-      option1 = `${greet}, me parece muy responsable que quiera tomar esta decisión con calma y conversarlo bien en familia. 🤝
+      option1 = `${greet}, muy responsable conversarlo en familia 🤝
 
-Precisamente para que puedan decidir con hechos reales y no solo con fotos, lo mejor es venir juntos a conocer el terreno y revisar el plano en persona, totalmente sin compromiso y sin costo.
+✨ Para decidir con hechos reales, vengan juntos a conocer el terreno y plano sin compromiso ni costo.
+${vehicleShort}
 
-${vehicleCommitmentParagraph}
+¿Los acompañamos *${schedule.primaryPair}* o *${schedule.secondaryPair} ${schedule.weekendHint}*?`;
 
-Los lotes mejor ubicados y el bono vigente en *${project.name}* se mueven rápido cada semana. ¿Le queda mejor que los acompañemos *${schedule.primaryPair}* o coordinamos en familia *${schedule.secondaryPair} ${schedule.weekendHint}*?`;
+      option2 = `${greet}, cuenta con todo mi apoyo para analizarlo con calma ✨
 
-      option2 = `${greet}, cuenta con todo mi respeto y apoyo para analizarlo con tranquilidad. ✨
+¿Qué punto puntual le gustaría aclarar primero (*ubicación, forma de pago o documentos*)?
 
-Para ayudarle a tomar la mejor decisión, dígame con total confianza: ¿qué punto específico le gustaría aclarar primero (ubicación, forma de pago, entrega o documentos)?
-
-¿Prefiere que conversemos 3 minutos por llamada *${schedule.primaryPair}* o le agendo un espacio tranquilo en oficina *${schedule.secondaryPair} ${schedule.weekendHint}*?`;
+¿Hablamos 3 minutos *${schedule.primaryPair}* o nos vemos en oficina *${schedule.secondaryPair}*?`;
 
       graphicRecommendations.push(`Enviar foto aérea + plano PDF de ${project.name} para que lo comparta con su familia.`);
       tacticalNote = "Invita a la familia a la salida gratuita o destapa la objeción real.";
@@ -820,21 +890,19 @@ Para ayudarle a tomar la mejor decisión, dígame con total confianza: ¿qué pu
       closingTechnique1 = "Cierre Benjamín Franklin + Respaldo Presencial";
       closingTechnique2 = "Cierre Puercoespín + Cita en Oficina";
 
-      option1 = `${greet}, excelente pregunta; en finca raíz la transparencia y el respaldo son lo más importante. 🛡️
+      option1 = `${greet}, excelente pregunta; el respaldo es lo primero 🛡️
 
-${matrix.companyName} cuenta con presencia física permanente aquí en Yopal (*${matrix.officeAddress}*) y *24 proyectos en Casanare* con avances verificables y entregas reales.
+🏢 ${matrix.companyName} tiene oficina permanente en Yopal (*${matrix.officeAddress}*) y *24 proyectos en Casanare* verificables. En oficina revisamos contrato y plano punto por punto.
 
-✅ En oficina revisamos directamente el contrato, el plano oficial de *${project.name}* y el esquema de entrega punto por punto.
+🚗 Salida a terreno con vehículo empresarial sin costo.
 
-${vehicleCommitmentParagraph}
+¿Verificamos todo personalmente *${schedule.primaryPair}*?`;
 
-¿Lo verificamos personalmente en oficina y salimos al terreno *${schedule.primaryPair}*?`;
+      option2 = `${greet}, está en todo su derecho de revisar documentos y terreno con sus propios ojos 📋
 
-      option2 = `${greet}, usted tiene todo el derecho de revisar cada documento y ver el terreno con sus propios ojos antes de dar un paso. 📋
+✨ Si revisamos los soportes en nuestra oficina de La Esperanza y hacemos el recorrido sin costo, ¿se sentiría tranquilo para elegir su lote?
 
-Si revisamos juntos los soportes en nuestra oficina de Barrio La Esperanza y hacemos el recorrido guiado sin costo, ¿se sentiría con tranquilidad para elegir su lote?
-
-Tengo agenda disponible *${schedule.primaryPair}* o *${schedule.secondaryPair} ${schedule.weekendHint}*. ¿Cuál horario reservamos?`;
+¿Agendamos *${schedule.primaryPair}* o *${schedule.secondaryPair}*?`;
 
       graphicRecommendations.push(
         "Enviar fotos de oficina Barrio La Esperanza + videos reales de obra en capacitacion.grok.me."
@@ -844,30 +912,33 @@ Tengo agenda disponible *${schedule.primaryPair}* o *${schedule.secondaryPair} $
       closingTechnique1 = "Doble Alternativa + Compromiso de Vehículo";
       closingTechnique2 = "Cierre Directo + Miopía de Valor";
 
-      option1 = `${introSelf}, sobre *${project.name}* quiero que avancemos de la manera más clara y práctica para usted. 🤝
+      option1 = `${introSelf}, avancemos de forma práctica con su inversión 🤝
 
 ${hist.alreadySentPrices
-  ? `Como ya revisamos las condiciones de *${project.name}*, el paso clave ahora es que vea la ubicación exacta en terreno y escoja entre los lotes mejor ubicados antes de que se separen.`
+  ? `📍 El siguiente paso ideal es conocer la ubicación real en terreno y elegir el mejor lote disponible.`
   : isShalom
-  ? `Recuerde que hoy en *Shalom* tiene 3 opciones claras: *$10.000.000* de contado con bono, *entrega inmediata* con $2.000.000 + 36 cuotas de $500.000, o cuota básica de *$300.000* firmando contrato.`
-  : `En *${project.name}* (${project.vereda}) tenemos facilidades directas y excelente valorización.`}
+  ? `🏡 En *Shalom* tiene 3 opciones: *$10M* contado con bono, *$2M* entrega inmediata + cuotas de $500k, o *$300k/mes* (además de nuestros otros 23 proyectos en Casanare).`
+  : `🏡 En *${project.name}* (${project.vereda}) tenemos facilidades directas y excelente valorización.`}
 
-${vehicleCommitmentParagraph}
+${vehicleShort}
 
-¿Concretamos su cita en oficina (${matrix.officeAddress}) o salida a terreno *${schedule.primaryPair}*?`;
+¿Agendamos visita u oficina *${schedule.primaryPair}*?`;
 
-      option2 = `${greet}, para resolverle todo con precisión y que pueda elegir el mejor lote en *${project.name}*, lo ideal es revisar el plano juntos y hacer el recorrido guiado con nuestro equipo técnico sin ningún costo. 📍
+      option2 = `${greet}, para ayudarle a elegir el mejor lote entre nuestros *24 proyectos*, lo ideal es revisar el plano juntos y hacer el recorrido sin costo 📍
 
-Si no le es posible *${schedule.primaryPair}*, puedo organizarle un espacio *${schedule.secondaryPair} ${schedule.weekendHint}*. ¿Qué horario aparto a su nombre y vendría en vehículo propio o de la empresa?`;
+¿Apartamos *${schedule.primaryPair}* o *${schedule.secondaryPair} ${schedule.weekendHint}*, en vehículo propio o de la empresa?`;
 
       graphicRecommendations.push(project.media?.recomendacionGrafica || `Enviar plano y fotos aéreas de ${project.name}.`);
-      tacticalNote = "Seguimiento coherente con historial: enfocado en cerrar fecha/hora y modalidad de vehículo.";
+      tacticalNote = "Seguimiento corto con saltos de línea, emojis y CTA directo.";
     }
 
     const reminder = buildReminderMessage(client, project, matrix, schedule);
-    const grokmeTips = `En capacitacion.grok.me abre la ficha #${project.num} ${project.name} para descargar ${project.media?.planoPdf ? "el plano PDF y fotos aéreas" : "las fotos aéreas y ubicación GPS"}.`;
+    const grokmeTips =
+      intent === "portfolio_all"
+        ? `Comparte el Atlas interactivo (${matrix.atlasUrl}) y abre capacitacion.grok.me para fotos/planos del proyecto que elija el cliente.`
+        : `En capacitacion.grok.me abre la ficha #${project.num} ${project.name} para descargar ${project.media?.planoPdf ? "el plano PDF y fotos aéreas" : "las fotos aéreas y ubicación GPS"}.`;
 
-    const aiAnalysis = `⚡ Modo plantilla local (sin IA real conectada). Detecté ${hist.importedTextCount} mensajes previos y ${hist.importedImgCount} capturas en memoria${hist.alreadySentPrices ? " (precios ya enviados antes)" : ""}. Conecta Gemini, Groq, OpenAI o Cloudflare Workers AI en "Activar IA" para análisis profundo real y lectura visual de capturas.`;
+    const aiAnalysis = `⚡ Modo plantilla local (${intent === "portfolio_all" ? "Portafolio 24 proyectos" : project.name}). Detecté ${hist.importedTextCount} mensajes previos y ${hist.importedImgCount} capturas${hist.alreadySentPrices ? " (precios ya enviados)" : ""}.`;
 
     if (learning.ranked.length > 0) {
       tacticalNote += ` | Mejor cierre calibrado: "${learning.ranked[0].name}" (${learning.ranked[0].rate}%).`;

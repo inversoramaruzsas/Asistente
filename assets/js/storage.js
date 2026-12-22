@@ -72,7 +72,16 @@ window.MARUZ_STORAGE = (() => {
   }
 
   function migrateState(state) {
-    state.matrix = { ...window.MARUZ_DATA.DEFAULT_MATRIX, ...(state.matrix || {}) };
+    const prevMatrix = state.matrix || {};
+    const prevRules = String(prevMatrix.masterRules || "");
+    const needsRulesUpgrade =
+      !prevRules.trim() ||
+      (!prevRules.includes("PORTAFOLIO COMPLETO (24 PROYECTOS)") && prevRules.includes("#1 IDENTIDAD") && prevRules.includes("#5 OPCIONES"));
+    state.matrix = {
+      ...window.MARUZ_DATA.DEFAULT_MATRIX,
+      ...prevMatrix,
+      ...(needsRulesUpgrade ? { masterRules: window.MARUZ_DATA.DEFAULT_MATRIX.masterRules } : {})
+    };
     state.soundEnabled = state.soundEnabled !== false;
     state.deletedClientIds = Array.isArray(state.deletedClientIds) ? state.deletedClientIds : [];
     state.clients = (state.clients || []).map((c) => ({
